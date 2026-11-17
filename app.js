@@ -5,10 +5,17 @@
    is exported to the camera roll as images the tracker can read (codec.js):
 
      Lot list   scanned off the tracker's screen ("Send to iPad") — the lots in
-                stock and the next slurry number. Optional: any material can
-                also be typed in by hand.
-     Entries    one per slurry: recipe, mixing steps, final mass, viscosity at
-                60 / 75 / 100 RPM, final-slurry and grind-gauge photos.
+                stock, the recipe library and the next slurry number. Any
+                material can also be typed in by hand.
+     Recipes    the tracker's library (from the lot list) plus recipes saved
+                on this iPad ("Save as recipe" on a slurry). A new slurry can
+                start from one: pick it, give the solids batch, and the lines
+                (scaled, lots picked) and the procedure are laid out.
+     Entries    one per slurry: recipe lines, the procedure as run (tick each
+                step off, with a timer for its time), final mass, viscometer
+                readings (rotor, speed, cP, torque) and the slurry temperature,
+                and six pictures — dry mix, kneading, final slurry, viscometer,
+                thermometer, grind gauge — the ones the slurry slide shows.
      Export     every chosen entry becomes a data card + its photos, each with a
                 label strip, saved to Photos in one go. The tracker's "Import
                 from iPad" files them. Exporting again later (QC added) is fine:
@@ -16,7 +23,7 @@
    ═══════════════════════════════════════════════════════════════════════════ */
 (function () {
   'use strict';
-  const APP_VERSION = '1.0.0';          // keep equal to VERSION in sw.js
+  const APP_VERSION = '1.1.0';          // keep equal to VERSION in sw.js
   const ROLES = [
     { r: 'active', l: 'Active material' },
     { r: 'carbon', l: 'Conductive material' },
@@ -28,13 +35,23 @@
   const SPEEDS = [60, 75, 100];
   const PREFIX = { anode: 'AS-', cathode: 'CS-', SE: 'SE-' };
   const MAX_SIDE = 3000;                // photos are scaled down to this long side
+  // the six pictures, in the order they are taken
+  const SHOTS = [
+    { k: 'drymix', l: 'Dry mix', when: 'mix' }, { k: 'kneading', l: 'Kneading', when: 'mix' }, { k: 'final', l: 'Final slurry', when: 'mix' },
+    { k: 'visc', l: 'Viscometer reading', when: 'qc' }, { k: 'temp', l: 'Slurry temperature', when: 'qc' }, { k: 'grind', l: 'Grind gauge', when: 'qc' },
+  ];
+  // viscometer range = K ÷ rpm (the tracker's table, slurry.js ROTOR_K)
+  const ROTOR_K = { '#25': 480000, '25': 480000, '3': 120000, '#3': 120000, '4': 600000, '#4': 600000 };
+  const viscRange = (rotor, rpm) => { const K = ROTOR_K[String(rotor || '').trim()], r = num(rpm); return K && r > 0 ? Math.round(K / r) : null; };
 
   const $ = (s, el) => (el || document).querySelector(s);
   const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const num = v => { const n = parseFloat(v); return isFinite(n) ? n : null; };
+  const num = v => { if (v === '' || v == null) return null; const n = parseFloat(v); return isFinite(n) ? n : null; };
+  const fmtG = v => (v == null || !isFinite(v)) ? '' : String(+(+v).toFixed(v >= 100 ? 1 : 2));
   const today = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
   const fmtWhen = iso => { if (!iso) return ''; const d = new Date(iso); return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' ' + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); };
+  const mmss = s => { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
   function toast(msg, bad) {
     const t = $('#toast'); t.textContent = msg; t.className = 'show' + (bad ? ' bad' : '');
     clearTimeout(toast._t); toast._t = setTimeout(() => { t.className = ''; }, 2600);
@@ -77,36 +94,73 @@
     try { if (navigator.storage && navigator.storage.persist && !(await navigator.storage.persisted())) await navigator.storage.persist(); } catch (e) {}
   }
 
+  /* ═════════════════════════ RECIPES ══════════════════════════════════════ */
+  let MINE = [];                           // recipes saved on this iPad (meta 'recipes')
+  // every recipe on hand: the tracker's (from the lot list) first, then this iPad's
+  function recipes() {
+    const fromPC = ((LOTS && LOTS.rc) || []).map(c => Object.assign(SlurryLog.recipeExpand(c), { src: 'pc' }));
+    return fromPC.concat(MINE.map(r => Object.assign({}, r, { src: 'ipad' })));
+  }
+  const recipeById = id => recipes().find(r => r.id === id) || null;
+  function finalSc(r) { const st = SlurryLog.recipeSteps(r, r.basis_g); const last = st[st.length - 1]; return last && last.sc !== '' ? last.sc : null; }
+  // the lot for a recipe line: same role and material name, enough left — else none
+  function pickLot(role, name, grams) {
+    const nm = String(name || '').trim().toLowerCase();
+    const hits = (LOTS ? LOTS.lots : []).filter(l => l[3] === role && String(l[1] || '').trim().toLowerCase() === nm && (l[4] == null || l[4] + 1e-6 >= grams));
+    return hits[0] || null;
+  }
+
   /* ═════════════════════════ ENTRIES ══════════════════════════════════════ */
+  const newIng = (role, x) => Object.assign({ k: SlurryLog.newId(4), role, rawmat_id: '', name: '', lot: '', grams: '' }, x || {});
+  const newStep = x => Object.assign({ k: SlurryLog.newId(4), name: '', adds: [], speed: '', unit: 'm/s', time: '', power: '', note: '', sc: '', done: false, actual_time: '', remark: '' }, x || {});
   function blankEntry() {
     return {
-      v: 1, id: SlurryLog.newId(16), created: new Date().toISOString(), updated: new Date().toISOString(), exported: null,
+      v: 2, id: SlurryLog.newId(16), created: new Date().toISOString(), updated: new Date().toISOString(), exported: null,
       slurry_id: '', slurry_type: '', slurry_date: today(), operator: '',
-      ingredients: [
-        { k: SlurryLog.newId(4), role: 'active', rawmat_id: '', name: '', lot: '', grams: '' },
-        { k: SlurryLog.newId(4), role: 'carbon', rawmat_id: '', name: '', lot: '', grams: '' },
-        { k: SlurryLog.newId(4), role: 'se', rawmat_id: '', name: '', lot: '', grams: '' },
-        { k: SlurryLog.newId(4), role: 'binder', rawmat_id: '', name: '', lot: '', grams: '' },
-        { k: SlurryLog.newId(4), role: 'solvent', rawmat_id: '', name: '', lot: '', grams: '' },
-      ],
-      mixing_steps: [{ machine: '', rpm: '', time: '' }],
-      final_mass: '', visc: { 60: { cp: '', torque: '' }, 75: { cp: '', torque: '' }, 100: { cp: '', torque: '' } },
+      recipe_id: '', recipe_name: '', batch_g: '',
+      ingredients: ROLES.map(R => newIng(R.r)),
+      steps: [newStep()],
+      final_mass: '',
+      visc_rows: SPEEDS.map(rpm => ({ rotor: '', rpm, cp: '', torque: '' })), visc_temp: '',
       notes: '', photos: [],
     };
+  }
+  /* An entry saved by Slurry Log 1.0 (mixing_steps {machine,rpm,time}, visc at
+     60/75/100) opens in the 1.1 shape. */
+  function upgrade(e) {
+    if (!Array.isArray(e.steps)) e.steps = (e.mixing_steps || []).filter(s => s && (s.machine || s.rpm || s.time))
+      .map(s => newStep({ name: s.machine || '', speed: s.rpm != null ? s.rpm : '', unit: 'rpm', time: s.time != null ? s.time : '' }));
+    if (!e.steps.length) e.steps = [newStep()];
+    if (!Array.isArray(e.visc_rows)) e.visc_rows = SPEEDS.map(rpm => ({ rotor: '', rpm, cp: (e.visc && e.visc[rpm] && e.visc[rpm].cp) || '', torque: (e.visc && e.visc[rpm] && e.visc[rpm].torque) || '' }));
+    ['recipe_id', 'recipe_name', 'batch_g', 'visc_temp'].forEach(k => { if (e[k] == null) e[k] = ''; });
+    return e;
+  }
+  // A new entry laid out from a recipe at a solids batch.
+  function entryFromRecipe(r, batch) {
+    const e = blankEntry();
+    e.slurry_type = r.type || ''; e.recipe_id = r.id; e.recipe_name = r.name || ''; e.batch_g = batch;
+    e.ingredients = SlurryLog.recipeIngredients(r, batch).map(x => {
+      const l = pickLot(x.role, x.name, x.grams);
+      return newIng(x.role, l ? { rawmat_id: l[0], name: l[1], lot: l[2], grams: x.grams } : { name: x.name, grams: x.grams, other: true });
+    });
+    e.steps = SlurryLog.recipeSteps(r, batch).map(st => newStep(st));
+    return e;
   }
   const changedSinceExport = e => !e.exported || String(e.updated) > String(e.exported);
   // NB: `updated` is set when an edit happens, and `exported` is the moment the
   // export's images were prepared — so an edit made after that still shows.
+  const viscDone = e => (e.visc_rows || []).some(r => num(r.cp) != null);
   function completeness(e) {
-    const c = SlurryLog.calc(e), hasV = SPEEDS.some(r => num(e.visc && e.visc[r] && e.visc[r].cp) != null);
+    const c = SlurryLog.calc(e), ph = k => (e.photos || []).some(p => p.kind === k);
     return [
-      ['recipe', c.solids > 0], ['solvent', c.solvent > 0], ['final mass', num(e.final_mass) != null],
-      ['final photo', (e.photos || []).some(p => p.kind === 'final')], ['viscosity', hasV], ['grind gauge', (e.photos || []).some(p => p.kind === 'grind')],
+      ['recipe', c.solids > 0], ['solvent', c.solvent > 0], ['steps', (e.steps || []).length > 0 && (e.steps || []).every(s => s.done)],
+      ['final mass', num(e.final_mass) != null], ['mix photos', ph('drymix') && ph('kneading') && ph('final')],
+      ['viscosity', viscDone(e)], ['QC photos', ph('visc') && ph('temp') && ph('grind')],
     ];
   }
 
   /* ═════════════════════════ ROUTER ═══════════════════════════════════════ */
-  let LOTS = null;                         // { at, nextNo, lots: [[id,name,lot,role,remaining]], machines }
+  let LOTS = null;                         // { at, nextNo, lots: [[id,name,lot,role,remaining]], machines, rc: [compact recipes] }
   let _leave = null;                       // cleanup for the current view (camera, timers)
   async function route() {
     if (_leave) { try { _leave(); } catch (e) {} _leave = null; }
@@ -117,6 +171,8 @@
       if (m) await viewEdit(m[1]);
       else if (h.startsWith('#/scan')) await viewScan();
       else if (h.startsWith('#/export')) await viewExport();
+      else if (h.startsWith('#/new')) await viewNew();
+      else if (h.startsWith('#/recipes')) await viewRecipes();
       else await viewHome();
     } catch (e) { console.error(e); $('#view').innerHTML = `<div class="note bad">Something went wrong: ${esc(e.message || e)}</div><a class="btn" href="#/">Back</a>`; }
   }
@@ -127,43 +183,106 @@
     const entries = (await getAll('entries')).sort((a, b) => String(b.updated).localeCompare(String(a.updated)));
     const standalone = window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
     const toExport = entries.filter(changedSinceExport).length;
+    const nR = recipes().length;
     $('#view').innerHTML = `
       ${standalone ? '' : `<div class="note info"><b>Install it first:</b> tap the Share button <b>⬆︎</b> in Safari → <b>Add to Home Screen</b>, then open Slurry Log from the home screen. It then works with no Wi-Fi, and iPadOS keeps its data.</div>`}
       <div class="bar">
-        <a class="btn pri" href="#" id="new">＋ New slurry</a>
+        <a class="btn pri" href="#/new">＋ New slurry</a>
         <a class="btn" href="#/export">⤴︎ Export${toExport ? ` (${toExport})` : ''}</a>
         <span class="grow"></span>
+        <a class="btn" href="#/recipes">Recipes${nR ? ` (${nR})` : ''}</a>
         <a class="btn" href="#/scan">Lot list ⟳</a>
       </div>
       <div class="note ${LOTS ? 'info' : 'warn'} small">${LOTS
-        ? `Lot list from the PC: <b>${LOTS.lots.length}</b> lots, scanned ${esc(fmtWhen(LOTS.at))}. Scan again whenever stock changes.`
+        ? `Lot list from the PC: <b>${LOTS.lots.length}</b> lots and <b>${(LOTS.rc || []).length}</b> recipes, scanned ${esc(fmtWhen(LOTS.at))}. Scan again whenever stock or recipes change.`
         : 'No lot list yet. In the tracker open <b>All Slurries → 📲 Send to iPad</b>, then tap <b>Lot list ⟳</b> here. You can also type materials by hand.'}</div>
       ${entries.length ? entries.map(e => {
+        upgrade(e);
         const cp = completeness(e);
         return `<a class="card entry" href="#/e/${e.id}">
           <div class="id">${esc(e.slurry_id || '(no ID yet)')} <span class="chip">${esc(e.slurry_type || 'no type')}</span>
             ${e.exported ? (changedSinceExport(e) ? '<span class="chip warn">changed since export</span>' : '<span class="chip ok">exported</span>') : '<span class="chip warn">not exported</span>'}</div>
-          <div class="meta">${esc(e.slurry_date || '')} · edited ${esc(fmtWhen(e.updated))}${e.exported ? ' · exported ' + esc(fmtWhen(e.exported)) : ''}</div>
+          <div class="meta">${esc(e.slurry_date || '')}${e.recipe_name ? ' · ' + esc(e.recipe_name) : ''} · edited ${esc(fmtWhen(e.updated))}${e.exported ? ' · exported ' + esc(fmtWhen(e.exported)) : ''}</div>
           <div>${cp.map(([l, ok]) => `<span class="chip ${ok ? 'ok' : ''}">${ok ? '✓' : '○'} ${l}</span>`).join('')}</div>
         </a>`;
       }).join('') : '<p class="muted pad">No slurries yet. Tap <b>＋ New slurry</b> to start one.</p>'}
       <p class="muted small pad">Everything stays on this iPad until you export it. Export after each session; the tracker only sees what is in the camera roll. Slurry Log ${APP_VERSION}</p>`;
-    $('#new').onclick = async ev => { ev.preventDefault(); const e = blankEntry(); await put('entries', e); askPersist(); location.hash = '#/e/' + e.id; };
+  }
+
+  /* ═════════════════════════ NEW: from a recipe, or blank ═════════════════ */
+  async function viewNew() {
+    $('#top-sub').textContent = 'new slurry';
+    const R = recipes();
+    $('#view').innerHTML = `
+      <div class="bar"><a class="btn" href="#/">‹ Back</a></div>
+      <div class="card"><h2>Start from a recipe</h2>
+        ${R.length ? `<div class="row">
+            <div class="f" style="flex:2 1 280px"><label>Recipe</label><select id="n-rcp">${R.map(r => `<option value="${esc(r.id)}">${esc(r.name || '(no name)')} · ${esc(r.type || '')}${r.src === 'ipad' ? ' · on this iPad' : ''}</option>`).join('')}</select></div>
+            <div class="f"><label>Solids batch (g)</label><input id="n-batch" type="number" inputmode="decimal" step="any" min="0"></div>
+          </div>
+          <div id="n-prev" class="small muted" style="margin-top:10px"></div>
+          <div class="bar" style="margin-top:12px"><button class="btn pri" id="n-go">Start with this recipe</button></div>`
+        : '<p class="muted small">No recipes yet. They come with the lot list from the tracker (<b>Lot list ⟳</b>), or save one from a slurry here with <b>Save as recipe</b>.</p>'}
+      </div>
+      <div class="card"><h2>Or enter it by hand</h2><button class="btn" id="n-blank">Blank slurry</button></div>`;
+    const go = async e => { await put('entries', e); askPersist(); location.hash = '#/e/' + e.id; };
+    $('#n-blank').onclick = () => go(blankEntry());
+    if (!R.length) return;
+    const sel = $('#n-rcp'), b = $('#n-batch');
+    const prev = () => {
+      const r = recipeById(sel.value); if (!r) return;
+      if (!(num(b.value) > 0)) b.value = r.basis_g || '';
+      const batch = num(b.value) || r.basis_g;
+      const ing = SlurryLog.recipeIngredients(r, batch), st = SlurryLog.recipeSteps(r, batch);
+      const miss = ing.filter(x => !pickLot(x.role, x.name, x.grams));
+      $('#n-prev').innerHTML = `${ing.map(x => `${esc(x.name || ROLE_L[x.role])} <b>${fmtG(x.grams)} g</b>`).join(' · ')}<br>
+        ${st.length} steps · final solid content <b>${st.length && st[st.length - 1].sc !== '' ? st[st.length - 1].sc + ' %' : '—'}</b>
+        ${miss.length ? `<br><span style="color:var(--warn)">No lot in the lot list for: ${miss.map(x => esc(x.name || ROLE_L[x.role])).join(', ')} — pick or type ${miss.length === 1 ? 'it' : 'them'} on the next page.</span>` : ''}`;
+    };
+    sel.onchange = () => { b.value = ''; prev(); };
+    b.oninput = prev;
+    $('#n-go').onclick = () => {
+      const r = recipeById(sel.value), batch = num(b.value);
+      if (!r) return; if (!(batch > 0)) { toast('Enter the solids batch', true); return; }
+      go(entryFromRecipe(r, batch));
+    };
+    prev();
+  }
+
+  /* ═════════════════════════ RECIPES on hand ══════════════════════════════ */
+  async function viewRecipes() {
+    $('#top-sub').textContent = 'recipes';
+    const R = recipes();
+    $('#view').innerHTML = `
+      <div class="bar"><a class="btn" href="#/">‹ Back</a><span class="grow"></span><a class="btn" href="#/scan">Lot list ⟳</a></div>
+      <p class="small muted">Recipes from the tracker come with the lot list — scan it again after a recipe changes there. Recipes saved on this iPad stay here (save one from a slurry with <b>Save as recipe</b>).</p>
+      ${R.length ? R.map(r => {
+        const sc = finalSc(r);
+        return `<div class="card"><div class="id" style="font-weight:700">${esc(r.name || '(no name)')} <span class="chip">${esc(r.type || '')}</span>
+            <span class="chip ${r.src === 'ipad' ? 'warn' : 'ok'}">${r.src === 'ipad' ? 'on this iPad' : 'from the tracker'}</span></div>
+          <div class="small muted">${fmtG(num(r.basis_g))} g solids · ${(r.steps || []).length} steps${sc != null ? ` · final solid content ${sc} %` : ''}</div>
+          <div class="small" style="margin-top:6px">${(r.materials || []).filter(m => m.role !== 'solvent').map(m => `${esc(m.name || ROLE_L[m.role])} <b>${num(m.pct) != null ? +(+m.pct).toFixed(2) : '—'}</b>`).join(' · ')}</div>
+          ${r.src === 'ipad' ? `<div class="bar" style="margin:10px 0 0"><button class="btn sm danger" data-del="${esc(r.id)}">Delete</button></div>` : ''}</div>`;
+      }).join('') : '<p class="muted pad">No recipes on this iPad yet.</p>'}`;
+    $$('[data-del]').forEach(b => b.onclick = async () => {
+      const r = MINE.find(x => x.id === b.dataset.del); if (!r || !confirm(`Delete the recipe “${r.name}” from this iPad?`)) return;
+      MINE = MINE.filter(x => x.id !== r.id); await setMeta('recipes', MINE); viewRecipes();
+    });
   }
 
   /* ═════════════════════════ EDIT ═════════════════════════════════════════ */
   async function viewEdit(id) {
     const e = await get('entries', id);
     if (!e) { location.hash = '#/'; return; }
+    upgrade(e);
     $('#top-sub').textContent = e.slurry_id || 'new slurry';
-    const urls = [];
-    _leave = () => urls.forEach(u => URL.revokeObjectURL(u));
+    const urls = [], timers = {};
+    _leave = () => { urls.forEach(u => URL.revokeObjectURL(u)); Object.values(timers).forEach(t => clearInterval(t.iv)); };
     let saveT = null;
     const save = () => { e.updated = new Date().toISOString(); clearTimeout(saveT); saveT = setTimeout(() => put('entries', e), 250); };
     const saveNow = () => { e.updated = new Date().toISOString(); clearTimeout(saveT); return put('entries', e); };
 
     const lotsFor = role => (LOTS ? LOTS.lots.filter(l => l[3] === role) : []);
-    const machines = () => Array.from(new Set([...(LOTS && LOTS.machines || []), ...e.mixing_steps.map(s => s.machine).filter(Boolean)]));
 
     function ingRow(ig, i) {
       const list = lotsFor(ig.role);
@@ -190,23 +309,51 @@
           <button class="btn sm" data-add="${R.r}">＋ ${esc(R.l.toLowerCase())}</button>`;
       }).join('');
     }
+    // The procedure: one card per step — what to add, speed, time; tick it off,
+    // run its timer, note the actual time if it differed.
     function stepsHTML() {
-      return e.mixing_steps.map((s, i) => `<div class="step" data-i="${i}"><div class="n">${i + 1}</div>
-        <div class="f"><label>Machine</label><input data-k="machine" list="machines" value="${esc(s.machine)}" autocomplete="off"></div>
-        <div class="f"><label>RPM</label><input data-k="rpm" type="number" inputmode="decimal" step="any" min="0" value="${esc(s.rpm)}"></div>
-        <div class="f"><label>Time (min)</label><input data-k="time" type="number" inputmode="decimal" step="any" min="0" value="${esc(s.time)}"></div>
-        <button class="btn icon danger" data-del title="Remove step">✕</button></div>`).join('')
-        + `<datalist id="machines">${machines().map(m => `<option value="${esc(m)}">`).join('')}</datalist>`;
+      return e.steps.map((s, i) => `<div class="pstep${s.done ? ' done' : ''}" data-i="${i}">
+        <div class="pstep-h">
+          <label class="tick"><input type="checkbox" data-k="done" ${s.done ? 'checked' : ''}><span>${i + 1}</span></label>
+          <input class="pstep-name" data-k="name" value="${esc(s.name)}" placeholder="Step name, e.g. Kneading">
+          ${s.sc !== '' && s.sc != null ? `<span class="chip">${esc(s.sc)} % solids</span>` : ''}
+          <button class="btn icon danger" data-del title="Remove step">✕</button></div>
+        ${(s.adds || []).length ? `<div class="pstep-adds">${s.adds.map(a => `<span class="chip add">＋ ${esc(a.name)} <b>${fmtG(num(a.g))} g</b></span>`).join('')}</div>` : ''}
+        <div class="row">
+          <div class="f"><label>Speed</label><div class="spd"><input data-k="speed" type="number" inputmode="decimal" step="any" min="0" value="${esc(s.speed)}">
+            <select data-k="unit">${['m/s', 'rpm'].map(u => `<option${u === (s.unit || 'm/s') ? ' selected' : ''}>${u}</option>`).join('')}</select></div></div>
+          <div class="f"><label>Time (min)</label><input data-k="time" type="number" inputmode="decimal" step="any" min="0" value="${esc(s.time)}"></div>
+          <div class="f"><label>Actual time (min)</label><input data-k="actual_time" type="number" inputmode="decimal" step="any" min="0" value="${esc(s.actual_time)}" placeholder="as planned"></div>
+          <button class="btn timer" data-timer="${i}" ${num(s.time) > 0 ? '' : 'disabled'}>▶ ${num(s.time) > 0 ? mmss(num(s.time) * 60) : 'timer'}</button>
+        </div>
+        ${s.note ? `<div class="small muted pstep-note">${esc(s.note)}</div>` : ''}
+        <div class="f" style="margin-top:6px"><input data-k="remark" value="${esc(s.remark)}" placeholder="Remark (what happened at this step)"></div>
+      </div>`).join('');
+    }
+    function viscHTML() {
+      return `<table class="visc"><tr><th>Rotor</th><th>RPM</th><th>Viscosity (cP)</th><th>Torque (%)</th><th>Range</th><th></th></tr>
+        ${e.visc_rows.map((r, i) => `<tr data-i="${i}">
+          <td><input data-k="rotor" list="rotors" value="${esc(r.rotor)}" placeholder="#25" style="width:80px"></td>
+          <td><input data-k="rpm" type="number" inputmode="decimal" step="any" min="0" value="${esc(r.rpm)}" style="width:80px"></td>
+          <td><input data-k="cp" type="number" inputmode="decimal" step="any" min="0" value="${esc(r.cp)}"></td>
+          <td><input data-k="torque" type="number" inputmode="decimal" step="any" min="0" value="${esc(r.torque)}"></td>
+          <td class="small muted" data-range></td>
+          <td><button class="btn icon danger" data-del title="Remove">✕</button></td></tr>
+          <tr class="vwarn-row"><td colspan="6" class="small" data-warn="${i}"></td></tr>`).join('')}
+      </table><datalist id="rotors">${['#25', '3', '4'].map(r => `<option value="${r}">`).join('')}</datalist>`;
     }
     function photoBlock(kind, label) {
-      return `<div class="card"><h2>${esc(label)} photo</h2><div class="thumbs" data-thumbs="${kind}"></div>
-        <div class="bar"><label class="btn pri pick">📷 Take photo<input type="file" accept="image/*" capture="environment" data-photo="${kind}"></label>
-        <label class="btn pick">From library<input type="file" accept="image/*" multiple data-photo="${kind}"></label></div></div>`;
+      return `<div class="shot"><h3>${esc(label)}</h3><div class="thumbs" data-thumbs="${kind}"></div>
+        <div class="bar"><label class="btn pri sm pick">📷 Take<input type="file" accept="image/*" capture="environment" data-photo="${kind}"></label>
+        <label class="btn sm pick">Library<input type="file" accept="image/*" multiple data-photo="${kind}"></label></div></div>`;
     }
 
     $('#view').innerHTML = `
-      <div class="bar"><a class="btn" href="#/">‹ All slurries</a><span class="grow"></span><button class="btn danger" id="del-entry">Delete</button></div>
+      <div class="bar"><a class="btn" href="#/">‹ All slurries</a><span class="grow"></span>
+        <button class="btn" id="save-rcp" title="Keep this slurry's make-up and steps as a recipe on this iPad">Save as recipe</button>
+        <button class="btn danger" id="del-entry">Delete</button></div>
       <div class="card"><h2>Slurry</h2>
+        ${e.recipe_name ? `<div class="note info small">From the recipe <b>${esc(e.recipe_name)}</b>${num(e.batch_g) ? ` at <b>${fmtG(num(e.batch_g))} g</b> solids` : ''}. Every amount below can be changed to what was actually weighed.</div>` : ''}
         <div class="row">
           <div class="f" style="flex:2 1 220px"><label>Slurry number / name</label><input id="f-id" value="${esc(e.slurry_id)}" autocomplete="off" autocapitalize="characters"></div>
           <button class="btn" id="suggest">Suggest</button>
@@ -220,17 +367,15 @@
       </div>
       <div class="card"><h2>Recipe</h2><div id="recipe">${recipeHTML()}</div>
         <h3>Calculated</h3><div class="sum" id="sum"></div></div>
-      <div class="card"><h2>Mixing steps</h2><div id="steps">${stepsHTML()}</div><button class="btn sm" id="add-step">＋ step</button></div>
-      ${photoBlock('final', 'Final slurry')}
+      <div class="card"><h2>Mixing procedure</h2><div id="steps">${stepsHTML()}</div><button class="btn sm" id="add-step">＋ step</button></div>
+      <div class="card"><h2>Mixing pictures</h2><div class="shots">${SHOTS.filter(s => s.when === 'mix').map(s => photoBlock(s.k, s.l)).join('')}</div></div>
       <div class="card"><h2>Final mass &amp; yield</h2><div class="row">
         <div class="f"><label>Final massed amount (g)</label><input id="f-final" type="number" inputmode="decimal" step="any" min="0" value="${esc(e.final_mass)}"></div>
         <div class="f"><label>Yield = final ÷ (solids + solvent)</label><div class="calc" id="yield">—</div></div></div></div>
-      <div class="card"><h2>Viscosity</h2><table class="visc"><tr><th></th><th>Viscosity (cP)</th><th>Torque (%)</th></tr>
-        ${SPEEDS.map(r => `<tr><td>${r} RPM</td>
-          <td><input data-visc="${r}" data-k="cp" type="number" inputmode="decimal" step="any" min="0" value="${esc(e.visc[r] && e.visc[r].cp)}"></td>
-          <td><input data-visc="${r}" data-k="torque" type="number" inputmode="decimal" step="any" min="0" value="${esc(e.visc[r] && e.visc[r].torque)}"></td></tr>`).join('')}
-      </table></div>
-      ${photoBlock('grind', 'Grind gauge')}
+      <div class="card"><h2>Viscosity</h2><div id="visc">${viscHTML()}</div>
+        <div class="bar" style="margin-top:8px"><button class="btn sm" id="add-visc">＋ reading</button></div>
+        <div class="row"><div class="f"><label>Slurry temperature (°C)</label><input id="f-vtemp" type="number" inputmode="decimal" step="any" value="${esc(e.visc_temp)}"></div></div></div>
+      <div class="card"><h2>QC pictures</h2><div class="shots">${SHOTS.filter(s => s.when === 'qc').map(s => photoBlock(s.k, s.l)).join('')}</div></div>
       <div class="card"><h2>Notes</h2><textarea id="f-notes">${esc(e.notes)}</textarea></div>
       <div class="bar"><a class="btn pri" href="#/">Done</a><span class="grow"></span><a class="btn" href="#/export">⤴︎ Export</a></div>`;
 
@@ -244,6 +389,14 @@
       ].map(([l, v]) => `<div><b>${esc(v)}</b><span>${esc(l)}</span></div>`).join('');
       $$('#recipe .ing').forEach(row => { const i = +row.dataset.i, v = c.ingPct[i]; const el = $('[data-pct]', row); if (el) el.textContent = v == null ? '' : v + '%'; });
       $('#yield').textContent = c.yieldPct == null ? '—' : c.yieldPct + ' %';
+    }
+    function refreshVisc() {
+      $$('#visc tr[data-i]').forEach(tr => {
+        const r = e.visc_rows[+tr.dataset.i]; if (!r) return;
+        const rg = viscRange(r.rotor, r.rpm); $('[data-range]', tr).textContent = rg ? '≤ ' + rg.toLocaleString('en-US') + ' cP' : '';
+        const t = num(r.torque), w = $(`[data-warn="${tr.dataset.i}"]`);
+        if (w) w.innerHTML = t == null ? '' : t > 100 ? '<span style="color:var(--bad)">Over range — smaller rotor or lower speed.</span>' : t < 10 ? '<span style="color:var(--warn)">Torque under 10 % — not reliable; larger rotor or higher speed.</span>' : '';
+      });
     }
     async function refreshIdWarn() {
       const all = await getAll('entries');
@@ -267,6 +420,7 @@
     $('#f-op').oninput = ev => { e.operator = ev.target.value; save(); };
     $('#f-notes').oninput = ev => { e.notes = ev.target.value; save(); };
     $('#f-final').oninput = ev => { e.final_mass = ev.target.value; save(); refreshCalc(); };
+    $('#f-vtemp').oninput = ev => { e.visc_temp = ev.target.value; save(); };
     $('#suggest').onclick = async () => {
       if (!e.slurry_type) { toast('Pick the type first', true); return; }
       if (e.slurry_id && !confirm('Replace “' + e.slurry_id + '”?')) return;
@@ -277,6 +431,14 @@
       if (!confirm('Delete ' + (e.slurry_id || 'this slurry') + ' and its photos from the iPad?' + (changedSinceExport(e) ? '\n\nIt has changes that were never exported.' : ''))) return;
       for (const p of await photosOf(e.id)) await del('photos', p.pid);
       await del('entries', e.id); location.hash = '#/';
+    };
+    $('#save-rcp').onclick = async () => {
+      if (!(SlurryLog.calc(e).solids > 0)) { toast('Enter the recipe lines first', true); return; }
+      const name = (prompt('Name for the recipe:', e.recipe_name ? e.recipe_name + ' (iPad)' : (e.slurry_type || 'slurry') + ' recipe') || '').trim();
+      if (!name) return;
+      if (recipes().some(r => String(r.name).trim().toLowerCase() === name.toLowerCase())) { toast('A recipe with that name is already here', true); return; }
+      MINE.push(SlurryLog.recipeFromEntry(e, name)); await setMeta('recipes', MINE);
+      toast(`Recipe “${name}” saved on this iPad`);
     };
 
     // ── recipe (delegated)
@@ -296,25 +458,57 @@
     });
     recipe.addEventListener('click', ev => {
       const add = ev.target.closest('[data-add]');
-      if (add) { e.ingredients.push({ k: SlurryLog.newId(4), role: add.dataset.add, rawmat_id: '', name: '', lot: '', grams: '' }); save(); recipe.innerHTML = recipeHTML(); refreshCalc(); return; }
+      if (add) { e.ingredients.push(newIng(add.dataset.add)); save(); recipe.innerHTML = recipeHTML(); refreshCalc(); return; }
       const d = ev.target.closest('[data-del]');
       if (d) { const i = +d.closest('.ing').dataset.i; e.ingredients.splice(i, 1); save(); recipe.innerHTML = recipeHTML(); refreshCalc(); }
     });
 
-    // ── mixing steps
+    // ── procedure
     const steps = $('#steps');
-    steps.addEventListener('input', ev => { const row = ev.target.closest('.step'); if (!row) return; e.mixing_steps[+row.dataset.i][ev.target.dataset.k] = ev.target.value; save(); });
-    steps.addEventListener('click', ev => { const d = ev.target.closest('[data-del]'); if (!d) return; e.mixing_steps.splice(+d.closest('.step').dataset.i, 1); save(); steps.innerHTML = stepsHTML(); });
-    $('#add-step').onclick = () => { const last = e.mixing_steps[e.mixing_steps.length - 1]; e.mixing_steps.push({ machine: last ? last.machine : '', rpm: '', time: '' }); save(); steps.innerHTML = stepsHTML(); };
+    const redrawSteps = () => { Object.values(timers).forEach(t => clearInterval(t.iv)); Object.keys(timers).forEach(k => delete timers[k]); steps.innerHTML = stepsHTML(); };
+    steps.addEventListener('input', ev => {
+      const row = ev.target.closest('.pstep'); if (!row) return; const s = e.steps[+row.dataset.i], k = ev.target.dataset.k; if (!k || k === 'done') return;
+      s[k] = ev.target.value; save();
+      if (k === 'time') { const b = $('[data-timer]', row); if (b && !timers[row.dataset.i]) { b.disabled = !(num(s.time) > 0); b.textContent = '▶ ' + (num(s.time) > 0 ? mmss(num(s.time) * 60) : 'timer'); } }
+    });
+    steps.addEventListener('change', ev => {
+      const row = ev.target.closest('.pstep'); if (!row) return; const s = e.steps[+row.dataset.i], k = ev.target.dataset.k;
+      if (k === 'done') { s.done = ev.target.checked; row.classList.toggle('done', s.done); save(); }
+      else if (k === 'unit') { s.unit = ev.target.value; save(); }
+    });
+    steps.addEventListener('click', ev => {
+      const d = ev.target.closest('[data-del]');
+      if (d) { if (!confirm('Remove this step?')) return; e.steps.splice(+d.closest('.pstep').dataset.i, 1); save(); redrawSteps(); return; }
+      const tb = ev.target.closest('[data-timer]'); if (!tb) return;
+      const i = tb.dataset.timer, s = e.steps[+i];
+      if (timers[i]) { clearInterval(timers[i].iv); delete timers[i]; tb.textContent = '▶ ' + mmss(num(s.time) * 60); tb.classList.remove('run'); return; }
+      const end = Date.now() + num(s.time) * 60000;
+      tb.classList.add('run');
+      timers[i] = { iv: setInterval(() => {
+        const left = (end - Date.now()) / 1000;
+        if (left <= 0) {
+          clearInterval(timers[i].iv); delete timers[i]; tb.classList.remove('run'); tb.textContent = '✓ ' + mmss(num(s.time) * 60);
+          if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+          toast(`Step ${+i + 1} — ${s.name || 'time'} is up`);
+          if (!s.done) { s.done = true; const cb = $(`.pstep[data-i="${i}"] [data-k=done]`); if (cb) { cb.checked = true; cb.closest('.pstep').classList.add('done'); } save(); }
+          return;
+        }
+        tb.textContent = '■ ' + mmss(left);
+      }, 250) };
+    });
+    $('#add-step').onclick = () => { const last = e.steps[e.steps.length - 1]; e.steps.push(newStep({ unit: last ? last.unit : 'm/s' })); save(); redrawSteps(); };
 
     // ── viscosity
-    $$('[data-visc]').forEach(inp => { inp.oninput = () => { const r = inp.dataset.visc; e.visc[r] = e.visc[r] || {}; e.visc[r][inp.dataset.k] = inp.value; save(); }; });
+    const visc = $('#visc');
+    visc.addEventListener('input', ev => { const tr = ev.target.closest('tr[data-i]'); if (!tr) return; e.visc_rows[+tr.dataset.i][ev.target.dataset.k] = ev.target.value; save(); refreshVisc(); });
+    visc.addEventListener('click', ev => { const d = ev.target.closest('[data-del]'); if (!d) return; e.visc_rows.splice(+d.closest('tr').dataset.i, 1); save(); visc.innerHTML = viscHTML(); refreshVisc(); });
+    $('#add-visc').onclick = () => { const last = e.visc_rows[e.visc_rows.length - 1]; e.visc_rows.push({ rotor: last ? last.rotor : '', rpm: '', cp: '', torque: '' }); save(); visc.innerHTML = viscHTML(); refreshVisc(); };
 
     // ── photos
     async function drawThumbs() {
       const ph = await photosOf(e.id);
-      ['final', 'grind'].forEach(kind => {
-        const box = $(`[data-thumbs="${kind}"]`);
+      SHOTS.forEach(({ k: kind }) => {
+        const box = $(`[data-thumbs="${kind}"]`); if (!box) return;
         const mine = ph.filter(p => p.kind === kind).sort((a, b) => String(a.created).localeCompare(String(b.created)));
         box.innerHTML = mine.length ? '' : '<span class="muted small">No photo yet.</span>';
         mine.forEach(p => {
@@ -342,7 +536,7 @@
       };
     });
 
-    refreshCalc(); refreshIdWarn(); drawThumbs();
+    refreshCalc(); refreshVisc(); refreshIdWarn(); drawThumbs();
   }
 
   // Decode through <img> (which applies the camera's EXIF rotation), scale down,
@@ -411,7 +605,7 @@
           if (!list || !Array.isArray(list.lots)) throw new Error('unexpected contents');
           await setMeta('lots', list); LOTS = list;
           if (stream) stream.getTracks().forEach(tr => tr.stop());
-          toast(`Lot list updated: ${list.lots.length} lots`); location.hash = '#/';
+          toast(`Lot list updated: ${list.lots.length} lots, ${(list.rc || []).length} recipes`); location.hash = '#/';
         } catch (err) { $('#scan-msg').textContent = 'Could not read the list (' + (err.message || err) + '). Try again.'; stop = false; got.clear(); raf = requestAnimationFrame(loop); }
       }
     };
@@ -420,32 +614,50 @@
 
   /* ═════════════════════════ EXPORT ═══════════════════════════════════════ */
   function summaryLines(e) {
+    upgrade(e);
     const c = SlurryLog.calc(e), L = [];
     L.push(`${e.slurry_id || '(no ID)'} · ${e.slurry_type || 'no type'} · ${e.slurry_date || ''}${e.operator ? ' · ' + e.operator : ''}`);
+    if (e.recipe_name) L.push(`Recipe: ${e.recipe_name}${num(e.batch_g) ? ' at ' + fmtG(num(e.batch_g)) + ' g solids' : ''}`);
     L.push('');
     e.ingredients.forEach((ig, i) => {
       if (num(ig.grams) == null) return;
       L.push(`${(ROLE_L[ig.role] || ig.role).padEnd(20)} ${String(num(ig.grams)).padStart(9)} g ${c.ingPct[i] != null ? String(c.ingPct[i]).padStart(7) + ' %' : '         '}  ${ig.name || ''}${ig.lot ? ' lot ' + ig.lot : ''}`);
     });
     L.push(`Batch (solids) ${c.solids} g · solvent ${c.solvent} g · solid content ${c.solidContent == null ? '—' : c.solidContent + ' %'}`);
-    const st = e.mixing_steps.filter(s => s.machine || s.rpm || s.time);
-    if (st.length) { L.push(''); st.forEach((s, i) => L.push(`Step ${i + 1}: ${s.machine || '—'} · ${s.rpm || '—'} rpm · ${s.time || '—'} min`)); }
+    const st = (e.steps || []).filter(s => s.name || s.speed !== '' || s.time !== '');
+    if (st.length) {
+      L.push('');
+      st.forEach((s, i) => L.push(`${s.done ? '✓' : '○'} ${i + 1}. ${(s.name || '—').slice(0, 30)} · ${s.speed !== '' ? s.speed + ' ' + (s.unit || '') : '—'} · ${num(s.actual_time) != null ? num(s.actual_time) + ' min (planned ' + (s.time || '—') + ')' : (s.time || '—') + ' min'}${s.sc !== '' && s.sc != null ? ' · ' + s.sc + ' %' : ''}`));
+    }
     if (num(e.final_mass) != null) L.push(`Final mass ${num(e.final_mass)} g · yield ${c.yieldPct == null ? '—' : c.yieldPct + ' %'}`);
-    const vs = SPEEDS.filter(r => e.visc[r] && (num(e.visc[r].cp) != null || num(e.visc[r].torque) != null));
-    if (vs.length) { L.push(''); vs.forEach(r => L.push(`${String(r).padStart(3)} RPM: ${num(e.visc[r].cp) ?? '—'} cP · torque ${num(e.visc[r].torque) ?? '—'} %`)); }
+    const vs = (e.visc_rows || []).filter(r => num(r.cp) != null || num(r.torque) != null);
+    if (vs.length) { L.push(''); vs.forEach(r => L.push(`${r.rotor ? 'Rotor ' + r.rotor + ' · ' : ''}${String(r.rpm).padStart(3)} RPM: ${num(r.cp) ?? '—'} cP · torque ${num(r.torque) ?? '—'} %`)); }
+    if (num(e.visc_temp) != null) L.push(`Slurry temperature ${num(e.visc_temp)} °C`);
     if (e.notes) { L.push(''); String(e.notes).split(/\n/).slice(0, 6).forEach(l => L.push(l.slice(0, 80))); }
     L.push(''); L.push(`Photos: ${(e.photos || []).length} · exported ${new Date().toLocaleString()}`);
     return L;
   }
-  // What travels: the entry without iPad-only bookkeeping.
+  /* What travels: the entry without iPad-only bookkeeping. The 1.0 fields
+     (mixing_steps, visc at 60/75/100) are still written beside the new ones, so
+     a tracker that has not been updated yet imports the entry as before. */
   function cardEntry(e) {
+    upgrade(e);
+    const steps = (e.steps || []).filter(s => s.name || s.speed !== '' || s.time !== '' || (s.adds || []).length);
+    const rows = (e.visc_rows || []).filter(r => num(r.cp) != null || num(r.torque) != null)
+      .map(r => ({ rotor: String(r.rotor || '').trim(), rpm: num(r.rpm) ?? '', cp: num(r.cp) ?? '', torque: num(r.torque) ?? '' }));
+    // 1.0's three speeds: the last reading at each speed
+    const at = rpm => rows.filter(r => r.rpm === rpm).pop() || { cp: '', torque: '' };
     return {
-      v: 1, id: e.id, created: e.created, updated: e.updated,
+      v: 2, id: e.id, created: e.created, updated: e.updated,
       slurry_id: e.slurry_id, slurry_type: e.slurry_type, slurry_date: e.slurry_date, operator: e.operator,
+      recipe_id: e.recipe_id || '', recipe_name: e.recipe_name || '', batch_g: num(e.batch_g) ?? '',
       ingredients: e.ingredients.filter(ig => num(ig.grams) != null).map(ig => ({ role: ig.role, rawmat_id: ig.rawmat_id || '', name: ig.name || '', lot: ig.lot || '', grams: num(ig.grams) })),
-      mixing_steps: e.mixing_steps.filter(s => s.machine || s.rpm || s.time).map(s => ({ machine: s.machine || '', rpm: num(s.rpm) ?? '', time: num(s.time) ?? '' })),
+      steps: steps.map(s => ({ name: s.name || '', adds: (s.adds || []).map(a => ({ name: a.name || '', role: a.role || '', g: num(a.g) ?? '' })), speed: num(s.speed) ?? '', unit: s.unit || 'm/s',
+        time: num(s.time) ?? '', actual_time: num(s.actual_time) ?? '', power: s.power || '', note: s.note || '', remark: s.remark || '', sc: num(s.sc) ?? '', done: !!s.done })),
+      mixing_steps: steps.map(s => ({ machine: s.name || '', rpm: s.unit === 'rpm' ? (num(s.speed) ?? '') : '', time: num(s.actual_time) ?? num(s.time) ?? '' })),
       final_mass: num(e.final_mass) ?? '',
-      visc: Object.fromEntries(SPEEDS.map(r => [r, { cp: num(e.visc[r] && e.visc[r].cp) ?? '', torque: num(e.visc[r] && e.visc[r].torque) ?? '' }])),
+      visc_rows: rows, visc_temp: num(e.visc_temp) ?? '',
+      visc: Object.fromEntries(SPEEDS.map(r => [r, { cp: at(r).cp, torque: at(r).torque }])),
       notes: e.notes || '', photos: (e.photos || []).map(p => ({ pid: p.pid, kind: p.kind })),
     };
   }
@@ -456,11 +668,12 @@
       const card = await SlurryLog.cardCanvas(cardEntry(e), summaryLines(e));
       files.push(new File([await SlurryLog.canvasBlob(card, 'image/png')], `slurrylog-${(e.slurry_id || 'entry').replace(/[^A-Za-z0-9-]+/g, '_')}-card.png`, { type: 'image/png' }));
       const ph = (await photosOf(e.id)).sort((a, b) => String(a.created).localeCompare(String(b.created)));
-      const idx = { final: 0, grind: 0 };
+      const idx = {};
       for (const p of ph) {
+        idx[p.kind] = (idx[p.kind] || 0) + 1;
         onStep && onStep(`${e.slurry_id || 'slurry'}: ${SlurryLog.KIND_LABEL[p.kind] || p.kind} photo`);
         const im = await loadImage(p.blob);
-        const cv = SlurryLog.photoWithStrip(im, im.naturalWidth, im.naturalHeight, { entryId: e.id, photoId: p.pid, kind: p.kind, slurryId: e.slurry_id, date: e.slurry_date, index: ++idx[p.kind] });
+        const cv = SlurryLog.photoWithStrip(im, im.naturalWidth, im.naturalHeight, { entryId: e.id, photoId: p.pid, kind: p.kind, slurryId: e.slurry_id, date: e.slurry_date, index: idx[p.kind] });
         files.push(new File([await SlurryLog.canvasBlob(cv, 'image/jpeg', 0.9)], `slurrylog-${(e.slurry_id || 'entry').replace(/[^A-Za-z0-9-]+/g, '_')}-${p.kind}-${idx[p.kind]}.jpg`, { type: 'image/jpeg' }));
       }
     }
@@ -527,9 +740,11 @@
       navigator.serviceWorker.register('sw.js').catch(err => console.warn('offline mode unavailable', err));
     }
     LOTS = (await meta('lots')) || null;
+    MINE = (await meta('recipes')) || [];
     window.addEventListener('hashchange', route);
     route();
   }
   start().catch(err => { $('#view').innerHTML = `<div class="note bad">Slurry Log could not start: ${esc(err.message || err)}</div>`; });
-  window.SlurryLogApp = { _test: { blankEntry, cardEntry, summaryLines, buildFiles, storePhoto, put, get, getAll, photosOf } };
+  window.SlurryLogApp = { _test: { blankEntry, cardEntry, summaryLines, buildFiles, storePhoto, put, get, getAll, photosOf, upgrade, entryFromRecipe, recipes, setMeta, meta,
+    setLots: v => { LOTS = v; }, setMine: v => { MINE = v; }, get mine() { return MINE; } } };
 })();

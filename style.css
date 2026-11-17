@@ -97,3 +97,24 @@ input[readonly] { background: var(--chip); }
   .ing .pct { display: none; }
   .step { grid-template-columns: 22px minmax(0, 1fr) 80px 80px 46px; }
 }
+
+/* ── 1.1: the procedure, pictures in slots, viscometer rows ── */
+.pstep { border: 1px solid var(--bd); border-radius: 10px; padding: 10px 12px; margin: 0 0 10px; background: #fff; }
+.pstep.done { background: var(--ok-bg); border-color: #b9dfc8; }
+.pstep-h { display: flex; gap: 8px; align-items: center; }
+.pstep-name { flex: 1 1 auto; font-weight: 600; }
+.tick { display: flex; align-items: center; gap: 6px; font-weight: 700; color: var(--mt); }
+.tick input { width: 28px; height: 28px; min-height: 0; margin: 0; }
+.pstep-adds { margin: 8px 0 2px; }
+.chip.add { background: #e6f0f8; color: #1f4f73; font-size: 14px; }
+.pstep .row { margin-top: 8px; }
+.pstep-note { margin-top: 6px; }
+.spd { display: flex; gap: 6px; }
+.spd input { flex: 1 1 80px; min-width: 0; }
+.spd select { flex: 0 0 84px; }
+.btn.timer { min-width: 110px; font-family: var(--mono); }
+.btn.timer.run { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); }
+.shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0 16px; }
+.shot h3 { margin: 4px 0; }
+.visc input { width: 100%; }
+.visc .vwarn-row td { padding-top: 0; }

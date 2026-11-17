@@ -39,9 +39,13 @@
   const FORMAT = 1;
   const MAGIC0 = 0x53, MAGIC1 = 0x4C;            // 'S','L'
   const T_PHOTO = 1, T_CARD = 2;
-  const KINDS = ['', 'final', 'grind'];          // index = byte in the strip
-  const KIND_LABEL = { final: 'Final slurry', grind: 'Grind gauge' };
-  const KIND_STEP = { final: 'mixing', grind: 'slurry-qc' };   // tracker photo step
+  /* index = the kind byte in the strip. New kinds are only ever APPENDED: an
+     older tracker reads an unknown byte as kind '' (files it under Mixing,
+     unlabelled) rather than refusing it, so this is not a FORMAT change — but
+     publish the tracker before the iPad app. */
+  const KINDS = ['', 'final', 'grind', 'drymix', 'kneading', 'visc', 'temp'];
+  const KIND_LABEL = { final: 'Final slurry', grind: 'Grind gauge', drymix: 'Dry mix', kneading: 'Kneading', visc: 'Viscometer', temp: 'Slurry temperature' };
+  const KIND_STEP = { final: 'mixing', grind: 'slurry-qc', drymix: 'mixing', kneading: 'mixing', visc: 'slurry-qc', temp: 'slurry-qc' };   // tracker photo step
 
   /* ── Geometry. Everything is a fraction of the image WIDTH, so the reader
         finds the strip and its cells from W alone. ─────────────────────────── */
@@ -317,12 +321,91 @@
     };
   }
 
+  /* ── Recipes — the same maths as the tracker's slurryrecipe.js ─────────────
+     The lot list carries recipes compactly (slurryrecipe.js compact()):
+       [id, name, type, basis_g, machine,
+        [[key, role, name, label, pct, sol_pct], …],
+        [[step name, [[key, g], …], speed, unit, time, power, note], …]]
+     expand() turns that back into { id, name, …, materials, steps }. A recipe
+     saved on the iPad is kept in the full shape and passes through untouched. */
+  function recipeExpand(c) {
+    if (!Array.isArray(c)) return c;
+    return {
+      id: c[0], name: c[1], type: c[2], basis_g: c[3], machine: c[4],
+      materials: (c[5] || []).map(m => ({ k: m[0], role: m[1], name: m[2], label: m[3], pct: m[4], sol_pct: m[5] })),
+      steps: (c[6] || []).map(s => ({ name: s[0], adds: (s[1] || []).map(a => ({ k: a[0], g: a[1] })), speed: s[2], unit: s[3], time: s[4], power: s[5], note: s[6] })),
+    };
+  }
+  const _solidFrac = m => { if (!m || m.role === 'solvent') return 0; const s = _n(m.sol_pct); return (s != null && s > 0 && s < 100) ? s / 100 : 1; };
+  const _factor = (r, batch) => { const b = _n(r && r.basis_g); return b > 0 && _n(batch) > 0 ? _n(batch) / b : 1; };
+  // the steps at a batch: additions scaled, solid content after each step
+  function recipeSteps(r, batch) {
+    const k = _factor(r, batch), mats = r.materials || [];
+    let solids = 0, total = 0;
+    return (r.steps || []).map(st => {
+      const adds = (st.adds || []).map(a => {
+        const m = mats.find(x => x.k === a.k), g = (_n(a.g) || 0) * k, f = _solidFrac(m);
+        solids += g * f; total += g;
+        const nm = m ? (m.name || m.role) : '?';
+        return { k: a.k, role: m ? m.role : '', name: f > 0 && f < 1 ? `${nm} solution (${_n(m.sol_pct)} wt%)` : nm, g: +g.toFixed(3) };
+      });
+      return { name: st.name || '', adds, speed: _n(st.speed) != null ? _n(st.speed) : '', unit: st.unit || 'm/s', time: _n(st.time) != null ? _n(st.time) : '',
+        power: st.power || '', note: st.note || '', sc: total > 0 ? +(solids / total * 100).toFixed(2) : '' };
+    });
+  }
+  // the ingredient lines at a batch: a solution's solid on its own line, its solvent with the solvent
+  function recipeIngredients(r, batch) {
+    batch = _n(batch) || _n(r.basis_g) || 0;
+    const k = _factor(r, batch), mats = r.materials || [], out = [];
+    const added = key => (r.steps || []).reduce((a, st) => a + (st.adds || []).filter(x => x.k === key).reduce((b, x) => b + (_n(x.g) || 0) * k, 0), 0);
+    let solSolvent = 0;
+    const order = { active: 0, carbon: 1, se: 2, binder: 3, solvent: 4 };
+    mats.slice().sort((a, b) => (order[a.role] ?? 9) - (order[b.role] ?? 9)).forEach(m => {
+      if (m.role === 'solvent') { const g = added(m.k); if (g > 0) out.push({ role: 'solvent', name: m.name || '', grams: +g.toFixed(3) }); return; }
+      const solid = (_n(m.pct) || 0) / 100 * batch, f = _solidFrac(m);
+      if (solid > 0) out.push({ role: m.role, name: m.name || '', grams: +solid.toFixed(3) });
+      if (f < 1) solSolvent += (added(m.k) || solid / f) * (1 - f);
+    });
+    if (solSolvent > 0.0005) {
+      const sv = out.find(x => x.role === 'solvent');
+      if (sv) sv.grams = +(sv.grams + solSolvent).toFixed(3); else out.push({ role: 'solvent', name: 'Solvent (in binder solution)', grams: +solSolvent.toFixed(3) });
+    }
+    return out;
+  }
+  /* An entry → a recipe (the iPad's "Save as recipe"): each solid's share of
+     the solids becomes its wt %, the steps' additions are rescaled to the
+     solids batch as basis. */
+  function recipeFromEntry(e, name) {
+    const ings = (e.ingredients || []).filter(x => _n(x.grams) > 0);
+    const solids = ings.filter(x => x.role !== 'solvent').reduce((a, x) => a + _n(x.grams), 0);
+    const mats = [], keyOf = {};
+    ings.forEach(x => {
+      const nm = String(x.name || '').trim(), id = x.role + '|' + nm.toLowerCase();
+      if (keyOf[id]) { const m = mats.find(y => y.k === keyOf[id]); if (m && x.role !== 'solvent') m._g += _n(x.grams); return; }
+      const k = 'm' + (mats.length + 1); keyOf[id] = k;
+      mats.push({ k, role: x.role, name: nm, label: '', pct: '', sol_pct: '', _g: x.role === 'solvent' ? 0 : _n(x.grams) });
+    });
+    mats.forEach(m => { if (m.role !== 'solvent' && solids > 0) m.pct = +(m._g / solids * 100).toFixed(3); delete m._g; });
+    const byName = n => { const nm = String(n || '').toLowerCase().replace(/ solution \(.*\)$/, ''); return mats.find(m => m.name.toLowerCase() === nm); };
+    // a material the steps add "… solution (8 wt%)" was weighed in as a solution:
+    // keep its strength, or the solution's solvent drops out of the recipe
+    (e.steps || []).forEach(st => (st.adds || []).forEach(a => {
+      const m = / solution \((\d+(?:\.\d+)?) wt%\)$/i.exec(String(a.name || '')), mat = m && byName(a.name);
+      if (mat && mat.role !== 'solvent') mat.sol_pct = +m[1];
+    }));
+    const steps = (e.steps || []).map(st => ({
+      name: st.name || '', speed: st.speed, unit: st.unit || 'm/s', time: _n(st.actual_time) != null ? _n(st.actual_time) : st.time, power: st.power || '', note: st.note || '',
+      adds: (st.adds || []).map(a => { const m = byName(a.name); return m ? { k: m.k, g: _n(a.g) } : null; }).filter(Boolean),
+    }));
+    return { id: 'ipad_' + newId(6), name: name || '', type: e.slurry_type || '', basis_g: +solids.toFixed(3), machine: '', materials: mats, steps, local: true, created: new Date().toISOString() };
+  }
+
   root.SlurryLog = {
     FORMAT, KINDS, KIND_LABEL, KIND_STEP, STRIP_FRAC, CARD_W,
     crc32, newId, stripH,
     photoWithStrip, cardCanvas, canvasBlob, readImage,
     lotListParts, parseLotPart, joinLotParts,
-    calc,
+    calc, recipeExpand, recipeSteps, recipeIngredients, recipeFromEntry,
     _test: { packStrip, unpackStrip, readCells, stripGrid, cardGrid, deflate, inflate },
   };
 })(typeof window !== 'undefined' ? window : self);
