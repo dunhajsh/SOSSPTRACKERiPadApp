@@ -12,7 +12,7 @@
                 start from one: pick it, give the solids batch, and the lines
                 (scaled, lots picked) and the procedure are laid out.
      Entries    one per slurry: recipe lines, the procedure as run (tick each
-                step off, with a timer for its time), final mass, viscometer
+                step off as it is done), final mass, viscometer
                 readings (rotor, speed, cP, torque) and the slurry temperature,
                 and six pictures — dry mix, kneading, final slurry, viscometer,
                 thermometer, grind gauge — the ones the slurry slide shows.
@@ -23,7 +23,7 @@
    ═══════════════════════════════════════════════════════════════════════════ */
 (function () {
   'use strict';
-  const APP_VERSION = '1.1.0';          // keep equal to VERSION in sw.js
+  const APP_VERSION = '1.2.0';          // keep equal to VERSION in sw.js
   const ROLES = [
     { r: 'active', l: 'Active material' },
     { r: 'carbon', l: 'Conductive material' },
@@ -39,6 +39,9 @@
   const SHOTS = [
     { k: 'drymix', l: 'Dry mix', when: 'mix' }, { k: 'kneading', l: 'Kneading', when: 'mix' }, { k: 'final', l: 'Final slurry', when: 'mix' },
     { k: 'visc', l: 'Viscometer reading', when: 'qc' }, { k: 'temp', l: 'Slurry temperature', when: 'qc' }, { k: 'grind', l: 'Grind gauge', when: 'qc' },
+    // anything that fits none of the six; the tracker files these under their own
+    // step (Additional photos), so they never stand in for a slot or reach the slide
+    { k: 'extra', l: 'Additional photos', when: 'extra' },
   ];
   // viscometer range = K ÷ rpm (the tracker's table, slurry.js ROTOR_K)
   const ROTOR_K = { '#25': 480000, '25': 480000, '3': 120000, '#3': 120000, '4': 600000, '#4': 600000 };
@@ -46,7 +49,26 @@
 
   const $ = (s, el) => (el || document).querySelector(s);
   const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
-  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  /* NO AUTOFILL. Safari's AutoFill, autocorrect and inline predictions jump in
+     on every field ("Operator" looks like a name to it, "Lot number" like a
+     phone number) and break the typing at the bench. Every field here is lab
+     data, never personal details, so all of it is switched off, on every
+     input and textarea, including the ones redrawn later (recipe lines,
+     steps, viscometer rows). An autocapitalize a field sets itself (the slurry
+     number's "characters") is kept. */
+  const NO_FILL_SKIP = new Set(['checkbox', 'radio', 'file', 'button', 'submit', 'range', 'color', 'hidden']);
+  function noAutofill(root) {
+    const els = root.matches && root.matches('input, textarea') ? [root] : $$('input, textarea', root);
+    for (const el of els) {
+      if (el.dataset.nofill || NO_FILL_SKIP.has(el.type)) continue;
+      el.dataset.nofill = '1';
+      el.setAttribute('autocomplete', 'off');
+      el.setAttribute('autocorrect', 'off');
+      el.setAttribute('spellcheck', 'false');
+      if (!el.hasAttribute('autocapitalize')) el.setAttribute('autocapitalize', 'off');
+    }
+  }
+  const esc =s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = v => { if (v === '' || v == null) return null; const n = parseFloat(v); return isFinite(n) ? n : null; };
   const fmtG = v => (v == null || !isFinite(v)) ? '' : String(+(+v).toFixed(v >= 100 ? 1 : 2));
   const today = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
@@ -146,6 +168,33 @@
     e.steps = SlurryLog.recipeSteps(r, batch).map(st => newStep(st));
     return e;
   }
+  /* A new entry copied from an earlier slurry on this iPad: its type, recipe
+     lines and mixing steps, nothing measured. Steps come back unticked, with
+     no actual time or remark. A line keeps its lot while that lot is still in
+     the lot list; otherwise it takes another lot of the same material with
+     enough left; failing both it keeps what was typed, and `stale` names it
+     so the page can say the lot needs checking. */
+  function entryFromSlurry(src) {
+    upgrade(src);
+    const e = blankEntry(), stale = [];
+    e.slurry_type = src.slurry_type || ''; e.recipe_id = src.recipe_id || ''; e.recipe_name = src.recipe_name || ''; e.batch_g = src.batch_g || '';
+    e.copied_from = src.slurry_id || '(no ID)';
+    e.ingredients = (src.ingredients || []).map(ig => {
+      const keep = ig.rawmat_id && LOTS && LOTS.lots.find(l => l[0] === ig.rawmat_id && l[3] === ig.role);
+      if (keep) return newIng(ig.role, { rawmat_id: keep[0], name: keep[1], lot: keep[2], grams: ig.grams });
+      const alt = ig.name ? pickLot(ig.role, ig.name, num(ig.grams) || 0) : null;
+      if (alt) return newIng(ig.role, { rawmat_id: alt[0], name: alt[1], lot: alt[2], grams: ig.grams });
+      if (ig.rawmat_id) stale.push(ig.name || ROLE_L[ig.role]);   // was picked from the list; a typed line never was
+      return newIng(ig.role, { name: ig.name || '', lot: ig.lot || '', grams: ig.grams, other: !!(ig.name || ig.lot || ig.other) });
+    });
+    if (!e.ingredients.length) e.ingredients = ROLES.map(R => newIng(R.r));
+    // the plan of each step only; a field the old step never had keeps newStep's default
+    const PLAN = ['name', 'speed', 'unit', 'time', 'power', 'note', 'sc'];
+    e.steps = (src.steps || []).map(s => newStep(Object.assign({ adds: (s.adds || []).map(a => Object.assign({}, a)) },
+      Object.fromEntries(PLAN.filter(k => s[k] != null).map(k => [k, s[k]])))));
+    if (!e.steps.length) e.steps = [newStep()];
+    return { e, stale };
+  }
   const changedSinceExport = e => !e.exported || String(e.updated) > String(e.exported);
   // NB: `updated` is set when an edit happens, and `exported` is the moment the
   // export's images were prepared — so an edit made after that still shows.
@@ -213,8 +262,19 @@
   async function viewNew() {
     $('#top-sub').textContent = 'new slurry';
     const R = recipes();
+    const old = (await getAll('entries')).map(upgrade)
+      .sort((a, b) => String(b.slurry_date || b.created).localeCompare(String(a.slurry_date || a.created)) || String(b.updated).localeCompare(String(a.updated)));
     $('#view').innerHTML = `
       <div class="bar"><a class="btn" href="#/">‹ Back</a></div>
+      <div class="card"><h2>Copy from</h2>
+        ${old.length ? `<div class="row">
+            <div class="f" style="flex:2 1 320px"><label>Earlier slurry</label><select id="n-src"><option value="">— pick a slurry —</option>${old.map(x =>
+              `<option value="${esc(x.id)}">${esc(x.slurry_id || '(no ID)')} · ${esc(x.slurry_type || 'no type')} · ${esc(x.slurry_date || '')}${x.recipe_name ? ' · ' + esc(x.recipe_name) : ''}</option>`).join('')}</select></div>
+          </div>
+          <div id="n-src-prev" class="small muted" style="margin-top:10px">Its recipe lines and mixing steps are copied in. Nothing measured comes with them: no final mass, viscosity, photos or notes.</div>
+          <div class="bar" style="margin-top:12px"><button class="btn pri" id="n-copy" disabled>Copy recipe &amp; steps</button></div>`
+        : '<p class="muted small">No slurries on this iPad yet to copy from.</p>'}
+      </div>
       <div class="card"><h2>Start from a recipe</h2>
         ${R.length ? `<div class="row">
             <div class="f" style="flex:2 1 280px"><label>Recipe</label><select id="n-rcp">${R.map(r => `<option value="${esc(r.id)}">${esc(r.name || '(no name)')} · ${esc(r.type || '')}${r.src === 'ipad' ? ' · on this iPad' : ''}</option>`).join('')}</select></div>
@@ -227,6 +287,20 @@
       <div class="card"><h2>Or enter it by hand</h2><button class="btn" id="n-blank">Blank slurry</button></div>`;
     const go = async e => { await put('entries', e); askPersist(); location.hash = '#/e/' + e.id; };
     $('#n-blank').onclick = () => go(blankEntry());
+    if (old.length) {
+      const src = $('#n-src'), copyBtn = $('#n-copy'), pv = $('#n-src-prev');
+      const pvDefault = pv.innerHTML;
+      src.onchange = () => {
+        const s = old.find(x => x.id === src.value); copyBtn.disabled = !s;
+        if (!s) { pv.innerHTML = pvDefault; return; }
+        const { e, stale } = entryFromSlurry(JSON.parse(JSON.stringify(s)));
+        const ing = e.ingredients.filter(ig => num(ig.grams) != null);
+        pv.innerHTML = `${ing.length ? ing.map(ig => `${esc(ig.name || ROLE_L[ig.role])} <b>${fmtG(num(ig.grams))} g</b>`).join(' · ') : 'No recipe lines'}<br>
+          ${e.steps.filter(st => st.name || st.speed !== '' || st.time !== '').length} steps
+          ${stale.length ? `<br><span style="color:var(--warn)">Lot no longer in the lot list for: ${stale.map(esc).join(', ')}. It is copied as typed; pick the new lot on the next page.</span>` : ''}`;
+      };
+      copyBtn.onclick = () => { const s = old.find(x => x.id === src.value); if (s) go(entryFromSlurry(JSON.parse(JSON.stringify(s))).e); };
+    }
     if (!R.length) return;
     const sel = $('#n-rcp'), b = $('#n-batch');
     const prev = () => {
@@ -276,8 +350,8 @@
     if (!e) { location.hash = '#/'; return; }
     upgrade(e);
     $('#top-sub').textContent = e.slurry_id || 'new slurry';
-    const urls = [], timers = {};
-    _leave = () => { urls.forEach(u => URL.revokeObjectURL(u)); Object.values(timers).forEach(t => clearInterval(t.iv)); };
+    const urls = [];
+    _leave = () => { urls.forEach(u => URL.revokeObjectURL(u)); };
     let saveT = null;
     const save = () => { e.updated = new Date().toISOString(); clearTimeout(saveT); saveT = setTimeout(() => put('entries', e), 250); };
     const saveNow = () => { e.updated = new Date().toISOString(); clearTimeout(saveT); return put('entries', e); };
@@ -309,22 +383,22 @@
           <button class="btn sm" data-add="${R.r}">＋ ${esc(R.l.toLowerCase())}</button>`;
       }).join('');
     }
-    // The procedure: one card per step — what to add, speed, time; tick it off,
-    // run its timer, note the actual time if it differed.
+    // The procedure: one card per step — what to add, speed, time; tick it off
+    // when it is done. (No actual-time box and no timer — removed 2026-11-20 at
+    // the lab's request. An entry saved earlier keeps its actual_time, which the
+    // export still prefers over the planned time.)
     function stepsHTML() {
       return e.steps.map((s, i) => `<div class="pstep${s.done ? ' done' : ''}" data-i="${i}">
         <div class="pstep-h">
           <label class="tick"><input type="checkbox" data-k="done" ${s.done ? 'checked' : ''}><span>${i + 1}</span></label>
           <input class="pstep-name" data-k="name" value="${esc(s.name)}" placeholder="Step name, e.g. Kneading">
-          ${s.sc !== '' && s.sc != null ? `<span class="chip">${esc(s.sc)} % solids</span>` : ''}
           <button class="btn icon danger" data-del title="Remove step">✕</button></div>
         ${(s.adds || []).length ? `<div class="pstep-adds">${s.adds.map(a => `<span class="chip add">＋ ${esc(a.name)} <b>${fmtG(num(a.g))} g</b></span>`).join('')}</div>` : ''}
         <div class="row">
           <div class="f"><label>Speed</label><div class="spd"><input data-k="speed" type="number" inputmode="decimal" step="any" min="0" value="${esc(s.speed)}">
             <select data-k="unit">${['m/s', 'rpm'].map(u => `<option${u === (s.unit || 'm/s') ? ' selected' : ''}>${u}</option>`).join('')}</select></div></div>
           <div class="f"><label>Time (min)</label><input data-k="time" type="number" inputmode="decimal" step="any" min="0" value="${esc(s.time)}"></div>
-          <div class="f"><label>Actual time (min)</label><input data-k="actual_time" type="number" inputmode="decimal" step="any" min="0" value="${esc(s.actual_time)}" placeholder="as planned"></div>
-          <button class="btn timer" data-timer="${i}" ${num(s.time) > 0 ? '' : 'disabled'}>▶ ${num(s.time) > 0 ? mmss(num(s.time) * 60) : 'timer'}</button>
+          <div class="f"><label>Solid content (%)</label><input data-k="sc" type="number" inputmode="decimal" step="any" min="0" max="100" value="${esc(s.sc)}"></div>
         </div>
         ${s.note ? `<div class="small muted pstep-note">${esc(s.note)}</div>` : ''}
         <div class="f" style="margin-top:6px"><input data-k="remark" value="${esc(s.remark)}" placeholder="Remark (what happened at this step)"></div>
@@ -343,7 +417,7 @@
       </table><datalist id="rotors">${['#25', '3', '4'].map(r => `<option value="${r}">`).join('')}</datalist>`;
     }
     function photoBlock(kind, label) {
-      return `<div class="shot"><h3>${esc(label)}</h3><div class="thumbs" data-thumbs="${kind}"></div>
+      return `<div class="shot">${label ? `<h3>${esc(label)}</h3>` : ''}<div class="thumbs" data-thumbs="${kind}"></div>
         <div class="bar"><label class="btn pri sm pick">📷 Take<input type="file" accept="image/*" capture="environment" data-photo="${kind}"></label>
         <label class="btn sm pick">Library<input type="file" accept="image/*" multiple data-photo="${kind}"></label></div></div>`;
     }
@@ -353,7 +427,8 @@
         <button class="btn" id="save-rcp" title="Keep this slurry's make-up and steps as a recipe on this iPad">Save as recipe</button>
         <button class="btn danger" id="del-entry">Delete</button></div>
       <div class="card"><h2>Slurry</h2>
-        ${e.recipe_name ? `<div class="note info small">From the recipe <b>${esc(e.recipe_name)}</b>${num(e.batch_g) ? ` at <b>${fmtG(num(e.batch_g))} g</b> solids` : ''}. Every amount below can be changed to what was actually weighed.</div>` : ''}
+        ${e.copied_from ? `<div class="note info small">Recipe and steps copied from <b>${esc(e.copied_from)}</b>. Check each amount and lot against what is actually weighed.</div>` : ''}
+        ${e.recipe_name && !e.copied_from ? `<div class="note info small">From the recipe <b>${esc(e.recipe_name)}</b>${num(e.batch_g) ? ` at <b>${fmtG(num(e.batch_g))} g</b> solids` : ''}. Every amount below can be changed to what was actually weighed.</div>` : ''}
         <div class="row">
           <div class="f" style="flex:2 1 220px"><label>Slurry number / name</label><input id="f-id" value="${esc(e.slurry_id)}" autocomplete="off" autocapitalize="characters"></div>
           <button class="btn" id="suggest">Suggest</button>
@@ -372,11 +447,14 @@
       <div class="card"><h2>Final mass &amp; yield</h2><div class="row">
         <div class="f"><label>Final massed amount (g)</label><input id="f-final" type="number" inputmode="decimal" step="any" min="0" value="${esc(e.final_mass)}"></div>
         <div class="f"><label>Yield = final ÷ (solids + solvent)</label><div class="calc" id="yield">—</div></div></div></div>
-      <div class="card"><h2>Viscosity</h2><div id="visc">${viscHTML()}</div>
-        <div class="bar" style="margin-top:8px"><button class="btn sm" id="add-visc">＋ reading</button></div>
-        <div class="row"><div class="f"><label>Slurry temperature (°C)</label><input id="f-vtemp" type="number" inputmode="decimal" step="any" value="${esc(e.visc_temp)}"></div></div></div>
+      <div class="card"><h2>Viscosity</h2>
+        <div class="row" style="margin-bottom:10px"><div class="f" style="flex:0 1 200px"><label>Temperature (°C)</label><input id="f-vtemp" type="number" inputmode="decimal" step="any" value="${esc(e.visc_temp)}"></div></div>
+        <div id="visc">${viscHTML()}</div>
+        <div class="bar" style="margin-top:8px"><button class="btn sm" id="add-visc">＋ reading</button></div></div>
       <div class="card"><h2>QC pictures</h2><div class="shots">${SHOTS.filter(s => s.when === 'qc').map(s => photoBlock(s.k, s.l)).join('')}</div></div>
       <div class="card"><h2>Notes</h2><textarea id="f-notes">${esc(e.notes)}</textarea></div>
+      <div class="card"><h2>Additional photos</h2>
+        <div class="shots">${photoBlock('extra', '')}</div></div>
       <div class="bar"><a class="btn pri" href="#/">Done</a><span class="grow"></span><a class="btn" href="#/export">⤴︎ Export</a></div>`;
 
     function refreshCalc() {
@@ -465,11 +543,10 @@
 
     // ── procedure
     const steps = $('#steps');
-    const redrawSteps = () => { Object.values(timers).forEach(t => clearInterval(t.iv)); Object.keys(timers).forEach(k => delete timers[k]); steps.innerHTML = stepsHTML(); };
+    const redrawSteps = () => { steps.innerHTML = stepsHTML(); };
     steps.addEventListener('input', ev => {
       const row = ev.target.closest('.pstep'); if (!row) return; const s = e.steps[+row.dataset.i], k = ev.target.dataset.k; if (!k || k === 'done') return;
       s[k] = ev.target.value; save();
-      if (k === 'time') { const b = $('[data-timer]', row); if (b && !timers[row.dataset.i]) { b.disabled = !(num(s.time) > 0); b.textContent = '▶ ' + (num(s.time) > 0 ? mmss(num(s.time) * 60) : 'timer'); } }
     });
     steps.addEventListener('change', ev => {
       const row = ev.target.closest('.pstep'); if (!row) return; const s = e.steps[+row.dataset.i], k = ev.target.dataset.k;
@@ -478,23 +555,7 @@
     });
     steps.addEventListener('click', ev => {
       const d = ev.target.closest('[data-del]');
-      if (d) { if (!confirm('Remove this step?')) return; e.steps.splice(+d.closest('.pstep').dataset.i, 1); save(); redrawSteps(); return; }
-      const tb = ev.target.closest('[data-timer]'); if (!tb) return;
-      const i = tb.dataset.timer, s = e.steps[+i];
-      if (timers[i]) { clearInterval(timers[i].iv); delete timers[i]; tb.textContent = '▶ ' + mmss(num(s.time) * 60); tb.classList.remove('run'); return; }
-      const end = Date.now() + num(s.time) * 60000;
-      tb.classList.add('run');
-      timers[i] = { iv: setInterval(() => {
-        const left = (end - Date.now()) / 1000;
-        if (left <= 0) {
-          clearInterval(timers[i].iv); delete timers[i]; tb.classList.remove('run'); tb.textContent = '✓ ' + mmss(num(s.time) * 60);
-          if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
-          toast(`Step ${+i + 1} — ${s.name || 'time'} is up`);
-          if (!s.done) { s.done = true; const cb = $(`.pstep[data-i="${i}"] [data-k=done]`); if (cb) { cb.checked = true; cb.closest('.pstep').classList.add('done'); } save(); }
-          return;
-        }
-        tb.textContent = '■ ' + mmss(left);
-      }, 250) };
+      if (d) { if (!confirm('Remove this step?')) return; e.steps.splice(+d.closest('.pstep').dataset.i, 1); save(); redrawSteps(); }
     });
     $('#add-step').onclick = () => { const last = e.steps[e.steps.length - 1]; e.steps.push(newStep({ unit: last ? last.unit : 'm/s' })); save(); redrawSteps(); };
 
@@ -627,7 +688,7 @@
     const st = (e.steps || []).filter(s => s.name || s.speed !== '' || s.time !== '');
     if (st.length) {
       L.push('');
-      st.forEach((s, i) => L.push(`${s.done ? '✓' : '○'} ${i + 1}. ${(s.name || '—').slice(0, 30)} · ${s.speed !== '' ? s.speed + ' ' + (s.unit || '') : '—'} · ${num(s.actual_time) != null ? num(s.actual_time) + ' min (planned ' + (s.time || '—') + ')' : (s.time || '—') + ' min'}${s.sc !== '' && s.sc != null ? ' · ' + s.sc + ' %' : ''}`));
+      st.forEach((s, i) => L.push(`${s.done ? '✓' : '○'} ${i + 1}. ${(s.name || '—').slice(0, 30)} · ${s.speed !== '' ? s.speed + ' ' + (s.unit || '') : '—'} · ${(s.time || '—') + ' min'}${s.sc !== '' && s.sc != null ? ' · ' + s.sc + ' %' : ''}`));
     }
     if (num(e.final_mass) != null) L.push(`Final mass ${num(e.final_mass)} g · yield ${c.yieldPct == null ? '—' : c.yieldPct + ' %'}`);
     const vs = (e.visc_rows || []).filter(r => num(r.cp) != null || num(r.torque) != null);
@@ -741,6 +802,10 @@
     }
     LOTS = (await meta('lots')) || null;
     MINE = (await meta('recipes')) || [];
+    // every field drawn from here on gets autofill switched off before it can be focused
+    new MutationObserver(ms => { for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) noAutofill(n); })
+      .observe(document.body, { childList: true, subtree: true });
+    noAutofill(document.body);
     window.addEventListener('hashchange', route);
     route();
   }

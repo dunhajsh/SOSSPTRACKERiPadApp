@@ -43,9 +43,13 @@
      older tracker reads an unknown byte as kind '' (files it under Mixing,
      unlabelled) rather than refusing it, so this is not a FORMAT change — but
      publish the tracker before the iPad app. */
-  const KINDS = ['', 'final', 'grind', 'drymix', 'kneading', 'visc', 'temp'];
-  const KIND_LABEL = { final: 'Final slurry', grind: 'Grind gauge', drymix: 'Dry mix', kneading: 'Kneading', visc: 'Viscometer', temp: 'Slurry temperature' };
-  const KIND_STEP = { final: 'mixing', grind: 'slurry-qc', drymix: 'mixing', kneading: 'mixing', visc: 'slurry-qc', temp: 'slurry-qc' };   // tracker photo step
+  /* 'extra' (7) is the iPad's Additional photos: any picture outside the six
+     slots. It files under its own step, slurry-extra, which has no slot in
+     slurry.js, so it never stands in for the final slurry or the grind gauge
+     and never reaches the slide. */
+  const KINDS = ['', 'final', 'grind', 'drymix', 'kneading', 'visc', 'temp', 'extra'];
+  const KIND_LABEL = { final: 'Final slurry', grind: 'Grind gauge', drymix: 'Dry mix', kneading: 'Kneading', visc: 'Viscometer', temp: 'Slurry temperature', extra: 'Additional photo' };
+  const KIND_STEP = { final: 'mixing', grind: 'slurry-qc', drymix: 'mixing', kneading: 'mixing', visc: 'slurry-qc', temp: 'slurry-qc', extra: 'slurry-extra' };   // tracker photo step
 
   /* ── Geometry. Everything is a fraction of the image WIDTH, so the reader
         finds the strip and its cells from W alone. ─────────────────────────── */
