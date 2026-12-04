@@ -118,3 +118,16 @@ input[readonly] { background: var(--chip); }
 .shot h3 { margin: 4px 0; }
 .visc input { width: 100%; }
 .visc .vwarn-row td { padding-top: 0; }
+
+/* ── 1.4: inventory overview ── */
+.invg { border-top: 1px solid var(--bd); padding: 10px 0 4px; }
+.invg-h { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 4px; }
+.invg-kg, .invl-kg { font-family: var(--mono); font-weight: 700; white-space: nowrap; }
+.invl { padding: 6px 0 6px 12px; }
+.invl.empty { opacity: .6; }
+.invl-t { display: flex; justify-content: space-between; gap: 10px; font-size: 15px; }
+.invl-kg { font-size: 15px; font-weight: 600; }
+.invbar { height: 10px; border-radius: 5px; background: var(--chip); overflow: hidden; margin: 5px 0 3px; }
+.invbar i { display: block; height: 100%; background: var(--ok); }
+.invbar i.low { background: var(--warn); }
+.invbar i.empty { background: var(--bad); }

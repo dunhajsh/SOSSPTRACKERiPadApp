@@ -23,7 +23,7 @@
    ═══════════════════════════════════════════════════════════════════════════ */
 (function () {
   'use strict';
-  const APP_VERSION = '1.3.0';          // keep equal to VERSION in sw.js
+  const APP_VERSION = '1.4.0';          // keep equal to VERSION in sw.js
   const ROLES = [
     { r: 'active', l: 'Active material' },
     { r: 'carbon', l: 'Conductive material' },
@@ -277,8 +277,64 @@
     return snapshot.concat(state.items.filter(item => !snapshot.some(existing => existing.id === item.id))).map(item => {
       const base = item.kg == null ? null : Number(item.kg);
       const pending = state.moves.filter(move => move.itemId === item.id && !(item.moveIds || []).includes(move.id));
-      return Object.assign({}, item, { balance: base == null ? null : +(base + pending.reduce((sum, move) => sum + move.kg, 0)).toFixed(6) });
+      const added = pending.reduce((sum, move) => sum + Math.max(0, move.kg), 0);
+      const inKg = item.inKg != null ? Number(item.inKg) : (item.id.startsWith('ipad-') ? Number(item.kg) : null);
+      return Object.assign({}, item, { balance: base == null ? null : +(base + pending.reduce((sum, move) => sum + move.kg, 0)).toFixed(6),
+        inTotal: inKg == null ? null : +(inKg + added).toFixed(6), pending: pending.length > 0 || item.id.startsWith('ipad-') });
     });
+  }
+  const LOW_FRACTION = 0.10;              // same threshold as the tracker's rawmatStockLevel
+  function stockLevel(item) {
+    if (item.balance == null) return null;
+    if (item.balance <= 1e-6) return 'empty';
+    if (item.inTotal > 0 && item.balance < item.inTotal * LOW_FRACTION) return 'low';
+    return 'ok';
+  }
+  const fmtKg = v => String(+(+v).toFixed(v >= 10 ? 2 : 3));
+  function inventoryOverviewHTML(items, categories) {
+    if (!items.length) return '';
+    const catName = id => (categories.find(c => c.id === id) || {}).name || '';
+    const groups = new Map();
+    items.forEach(item => {
+      const key = String(item.name || item.id).trim().toLowerCase();
+      if (!groups.has(key)) groups.set(key, { name: item.name || item.id, lots: [] });
+      groups.get(key).lots.push(item);
+    });
+    const sorted = Array.from(groups.values()).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    const levels = items.map(stockLevel);
+    const inStock = levels.filter(l => l === 'ok' || l === 'low').length;
+    const chip = (level, item) => (level === 'low' ? '<span class="chip warn">low</span>' : level === 'empty' ? '<span class="chip bad">used up</span>' : '')
+      + (item.qc === 'fail' ? '<span class="chip bad">QC failed</span>' : '') + (item.pending ? '<span class="chip">pending</span>' : '');
+    return `<div class="card" id="inv-overview"><h2>Current inventory</h2>
+      <div class="sum" style="margin-bottom:12px"><div><b>${groups.size}</b><span>Materials</span></div><div><b>${inStock}</b><span>Lots in stock</span></div>
+        <div><b>${levels.filter(l => l === 'low').length}</b><span>Lots running low</span></div><div><b>${levels.filter(l => l === 'empty').length}</b><span>Lots used up</span></div></div>
+      <div class="row" style="margin-bottom:8px"><div class="f"><input id="inv-q" type="search" placeholder="Search material, lot, supplier…" aria-label="Search inventory"></div>
+        <label class="tick" style="font-weight:600"><input type="checkbox" id="inv-empty"> Show used-up lots</label></div>
+      ${sorted.map(g => {
+        const total = g.lots.reduce((sum, lot) => sum + (lot.balance > 0 ? lot.balance : 0), 0);
+        return `<div class="invg">
+          <div class="invg-h"><b>${esc(g.name)}</b><span class="invg-kg">${g.lots.some(lot => lot.balance != null) ? fmtKg(total) + ' kg' : 'untracked'}</span></div>
+          ${g.lots.map(lot => {
+            const level = stockLevel(lot), pct = lot.inTotal > 0 && lot.balance != null ? Math.max(0, Math.min(100, lot.balance / lot.inTotal * 100)) : null;
+            return `<div class="invl${level === 'empty' ? ' empty' : ''}" data-q="${esc([g.name, lot.lot, lot.supplier, catName(lot.category)].join(' ').toLowerCase())}">
+              <div class="invl-t"><span>${esc(lot.lot || lot.id)}${catName(lot.category) ? ` <span class="muted small">· ${esc(catName(lot.category))}</span>` : ''}</span>
+                <span class="invl-kg">${lot.balance == null ? 'untracked' : fmtKg(lot.balance) + ' kg'}${pct != null ? ` <span class="muted small">of ${fmtKg(lot.inTotal)}</span>` : ''}</span></div>
+              ${pct != null ? `<div class="invbar"><i class="${level || ''}" style="width:${pct.toFixed(1)}%"></i></div>` : ''}
+              <div>${chip(level, lot)}</div></div>`;
+          }).join('')}</div>`;
+      }).join('')}
+      <p class="muted small" id="inv-none" style="display:none">Nothing matches.</p>
+      <p class="muted small">Balances are the tracker snapshot plus pending iPad changes. A lot is <b>low</b> under ${LOW_FRACTION * 100} % of what came in.</p></div>`;
+  }
+  function filterInventoryOverview() {
+    const q = ($('#inv-q') || {}).value ? $('#inv-q').value.trim().toLowerCase() : '', showEmpty = $('#inv-empty') && $('#inv-empty').checked;
+    let any = false;
+    $$('#inv-overview .invg').forEach(g => {
+      let shown = 0;
+      $$('.invl', g).forEach(l => { const on = (!q || l.dataset.q.includes(q)) && (showEmpty || !l.classList.contains('empty')); l.style.display = on ? '' : 'none'; if (on) shown++; });
+      g.style.display = shown ? '' : 'none'; if (shown) any = true;
+    });
+    if ($('#inv-none')) $('#inv-none').style.display = any ? 'none' : '';
   }
   async function viewInventory() {
     $('#top-sub').textContent = 'inventory';
@@ -304,7 +360,9 @@
         <div class="row"><div class="f"><label for="inv-supplier">Supplier</label><input id="inv-supplier"></div><div class="f"><label for="inv-received">Received (kg)</label><input id="inv-received" type="number" min="0" step="any" inputmode="decimal"></div>
           <div class="f"><label for="inv-received-date">Received date</label><input id="inv-received-date" type="date" value="${today()}"></div></div>
         <div class="bar" style="margin-top:12px"><button class="btn" id="inv-create">Create lot</button></div></div>
-      <div class="card"><h2>Pending changes</h2>${state.items.length || state.moves.length ? state.items.map(item => `<div class="row" style="margin-bottom:8px"><span class="f">New: ${esc(item.name)} · ${esc(item.lot)} · ${esc(item.kg)} kg</span><button class="btn sm danger" data-inv-item="${esc(item.id)}" aria-label="Remove pending lot ${esc(item.name)}">Remove</button></div>`).join('') + state.moves.map(move => `<div class="row" style="margin-bottom:8px"><span class="f">${esc((items.find(item => item.id === move.itemId) || {}).name || move.itemId)}: ${move.kg > 0 ? '+' : ''}${esc(move.kg)} kg · ${esc(move.reason)} · ${esc(move.date)}</span><button class="btn sm danger" data-inv-move="${esc(move.id)}" aria-label="Remove pending adjustment">Remove</button></div>`).join('') : '<div class="muted">No pending changes.</div>'}</div>`;
+      <div class="card"><h2>Pending changes</h2>${state.items.length || state.moves.length ? state.items.map(item => `<div class="row" style="margin-bottom:8px"><span class="f">New: ${esc(item.name)} · ${esc(item.lot)} · ${esc(item.kg)} kg</span><button class="btn sm danger" data-inv-item="${esc(item.id)}" aria-label="Remove pending lot ${esc(item.name)}">Remove</button></div>`).join('') + state.moves.map(move => `<div class="row" style="margin-bottom:8px"><span class="f">${esc((items.find(item => item.id === move.itemId) || {}).name || move.itemId)}: ${move.kg > 0 ? '+' : ''}${esc(move.kg)} kg · ${esc(move.reason)} · ${esc(move.date)}</span><button class="btn sm danger" data-inv-move="${esc(move.id)}" aria-label="Remove pending adjustment">Remove</button></div>`).join('') : '<div class="muted">No pending changes.</div>'}</div>
+      ${inventoryOverviewHTML(items, categories)}`;
+    if ($('#inv-q')) { $('#inv-q').oninput = filterInventoryOverview; $('#inv-empty').onchange = filterInventoryOverview; filterInventoryOverview(); }
     $$('[data-inv-item]').forEach(button => { button.onclick = async () => {
       if (!confirm('Remove this pending lot and its pending adjustments? This does not undo anything already imported into the tracker.')) return;
       state.items = state.items.filter(item => item.id !== button.dataset.invItem);
