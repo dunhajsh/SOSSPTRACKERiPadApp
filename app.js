@@ -23,7 +23,7 @@
    ═══════════════════════════════════════════════════════════════════════════ */
 (function () {
   'use strict';
-  const APP_VERSION = '1.2.0';          // keep equal to VERSION in sw.js
+  const APP_VERSION = '1.3.0';          // keep equal to VERSION in sw.js
   const ROLES = [
     { r: 'active', l: 'Active material' },
     { r: 'carbon', l: 'Conductive material' },
@@ -218,6 +218,7 @@
     window.scrollTo(0, 0);
     try {
       if (m) await viewEdit(m[1]);
+      else if (h.startsWith('#/inventory')) await viewInventory();
       else if (h.startsWith('#/scan')) await viewScan();
       else if (h.startsWith('#/export')) await viewExport();
       else if (h.startsWith('#/new')) await viewNew();
@@ -237,6 +238,7 @@
       ${standalone ? '' : `<div class="note info"><b>Install it first:</b> tap the Share button <b>⬆︎</b> in Safari → <b>Add to Home Screen</b>, then open Slurry Log from the home screen. It then works with no Wi-Fi, and iPadOS keeps its data.</div>`}
       <div class="bar">
         <a class="btn pri" href="#/new">＋ New slurry</a>
+        <a class="btn" href="#/inventory">Inventory</a>
         <a class="btn" href="#/export">⤴︎ Export${toExport ? ` (${toExport})` : ''}</a>
         <span class="grow"></span>
         <a class="btn" href="#/recipes">Recipes${nR ? ` (${nR})` : ''}</a>
@@ -256,6 +258,89 @@
         </a>`;
       }).join('') : '<p class="muted pad">No slurries yet. Tap <b>＋ New slurry</b> to start one.</p>'}
       <p class="muted small pad">Everything stays on this iPad until you export it. Export after each session; the tracker only sees what is in the camera roll. Slurry Log ${APP_VERSION}</p>`;
+  }
+
+  async function inventoryState() {
+    return (await meta('inventoryChanges')) || { items: [], moves: [] };
+  }
+  async function reconcileInventory(list) {
+    if (!Array.isArray(list.inventory)) return;
+    const state = await inventoryState();
+    const ids = new Set(list.inventory.map(item => item.id));
+    const moveIds = new Set(list.inventory.flatMap(item => item.moveIds || []));
+    state.items = state.items.filter(item => !ids.has(item.id));
+    state.moves = state.moves.filter(move => !moveIds.has(move.id));
+    await setMeta('inventoryChanges', state);
+  }
+  function inventoryItems(state) {
+    const snapshot = Array.isArray(LOTS && LOTS.inventory) ? LOTS.inventory : [];
+    return snapshot.concat(state.items.filter(item => !snapshot.some(existing => existing.id === item.id))).map(item => {
+      const base = item.kg == null ? null : Number(item.kg);
+      const pending = state.moves.filter(move => move.itemId === item.id && !(item.moveIds || []).includes(move.id));
+      return Object.assign({}, item, { balance: base == null ? null : +(base + pending.reduce((sum, move) => sum + move.kg, 0)).toFixed(6) });
+    });
+  }
+  async function viewInventory() {
+    $('#top-sub').textContent = 'inventory';
+    const state = await inventoryState(), items = inventoryItems(state);
+    const categories = (LOTS && LOTS.categories) || [];
+    $('#view').innerHTML = `
+      <div class="bar"><a class="btn" href="#/">‹ Back</a><a class="btn" href="#/scan/inventory">Scan tracker inventory</a>
+        <button class="btn pri" id="inv-export" ${state.items.length || state.moves.length ? '' : 'disabled'}>Share changes (${state.items.length + state.moves.length})</button></div>
+      <div class="note ${Array.isArray(LOTS && LOTS.inventory) ? 'info' : 'warn'} small">${Array.isArray(LOTS && LOTS.inventory)
+        ? `Tracker snapshot: ${esc(fmtWhen(LOTS.at))}. Balances include pending iPad adjustments.`
+        : 'Scan the tracker lot list to load inventory and categories.'}</div>
+      <div class="card"><h2>Adjust stock</h2>
+        <div class="row"><div class="f"><label for="inv-item">Material / lot</label><select id="inv-item"><option value="">Select material</option>
+          ${items.map(item => `<option value="${esc(item.id)}">${esc(item.name || item.id)} · ${esc(item.lot || item.id)} · ${item.balance == null ? 'untracked' : esc(item.balance) + ' kg'}${item.qc === 'fail' ? ' · QC failed' : ''}</option>`).join('')}</select></div>
+          <div class="f"><label for="inv-dir">Change</label><select id="inv-dir"><option value="-1">Remove</option><option value="1">Add</option></select></div>
+          <div class="f"><label for="inv-amount">Amount</label><input id="inv-amount" type="number" min="0" step="any" inputmode="decimal"></div>
+          <div class="f"><label for="inv-unit">Unit</label><select id="inv-unit"><option value="kg">kg</option><option value="g">g</option></select></div></div>
+        <div class="row"><div class="f"><label for="inv-reason">Reason</label><input id="inv-reason"></div><div class="f"><label for="inv-by">Logged by</label><input id="inv-by"></div><div class="f"><label for="inv-date">Date</label><input id="inv-date" type="date" value="${today()}"></div></div>
+        <div class="bar" style="margin-top:12px"><button class="btn pri" id="inv-adjust">Record adjustment</button></div></div>
+      <div class="card"><h2>New material lot</h2>
+        <div class="row"><div class="f"><label for="inv-name">Material / grade</label><input id="inv-name"></div><div class="f"><label for="inv-lot">Lot / batch</label><input id="inv-lot"></div>
+          <div class="f"><label for="inv-category">Category</label><select id="inv-category"><option value="">Select category</option>${categories.map(cat => `<option value="${esc(cat.id)}">${esc(cat.name)}</option>`).join('')}</select></div></div>
+        <div class="row"><div class="f"><label for="inv-supplier">Supplier</label><input id="inv-supplier"></div><div class="f"><label for="inv-received">Received (kg)</label><input id="inv-received" type="number" min="0" step="any" inputmode="decimal"></div>
+          <div class="f"><label for="inv-received-date">Received date</label><input id="inv-received-date" type="date" value="${today()}"></div></div>
+        <div class="bar" style="margin-top:12px"><button class="btn" id="inv-create">Create lot</button></div></div>
+      <div class="card"><h2>Pending changes</h2>${state.items.length || state.moves.length ? state.items.map(item => `<div class="row" style="margin-bottom:8px"><span class="f">New: ${esc(item.name)} · ${esc(item.lot)} · ${esc(item.kg)} kg</span><button class="btn sm danger" data-inv-item="${esc(item.id)}" aria-label="Remove pending lot ${esc(item.name)}">Remove</button></div>`).join('') + state.moves.map(move => `<div class="row" style="margin-bottom:8px"><span class="f">${esc((items.find(item => item.id === move.itemId) || {}).name || move.itemId)}: ${move.kg > 0 ? '+' : ''}${esc(move.kg)} kg · ${esc(move.reason)} · ${esc(move.date)}</span><button class="btn sm danger" data-inv-move="${esc(move.id)}" aria-label="Remove pending adjustment">Remove</button></div>`).join('') : '<div class="muted">No pending changes.</div>'}</div>`;
+    $$('[data-inv-item]').forEach(button => { button.onclick = async () => {
+      if (!confirm('Remove this pending lot and its pending adjustments? This does not undo anything already imported into the tracker.')) return;
+      state.items = state.items.filter(item => item.id !== button.dataset.invItem);
+      state.moves = state.moves.filter(move => move.itemId !== button.dataset.invItem);
+      await setMeta('inventoryChanges', state); await viewInventory();
+    }; });
+    $$('[data-inv-move]').forEach(button => { button.onclick = async () => {
+      if (!confirm('Remove this pending adjustment? This does not undo anything already imported into the tracker.')) return;
+      state.moves = state.moves.filter(move => move.id !== button.dataset.invMove);
+      await setMeta('inventoryChanges', state); await viewInventory();
+    }; });
+    $('#inv-adjust').onclick = async () => {
+      const item = items.find(row => row.id === $('#inv-item').value), amount = Number($('#inv-amount').value), reason = $('#inv-reason').value.trim();
+      const kg = +(amount * ($('#inv-unit').value === 'g' ? 0.001 : 1)).toFixed(6) * Number($('#inv-dir').value);
+      if (!item || !Number.isFinite(amount) || amount <= 0 || !kg || !reason || !$('#inv-date').value) return toast('Select a lot, amount, date and reason', true);
+      if (kg < 0 && item.balance != null && item.balance + kg < -1e-9) return toast('Not enough stock in this snapshot', true);
+      state.moves.push({ id: SlurryLog.newId(16), itemId: item.id, name: item.name, lot: item.lot, kg, reason, by: $('#inv-by').value.trim(), date: $('#inv-date').value, ts: new Date().toISOString() });
+      await setMeta('inventoryChanges', state); await viewInventory(); toast('Adjustment recorded');
+    };
+    $('#inv-create').onclick = async () => {
+      const name = $('#inv-name').value.trim(), lot = $('#inv-lot').value.trim(), category = $('#inv-category').value;
+      const value = $('#inv-received').value, kg = Number(value);
+      if (!name || !lot || !category || value === '' || !Number.isFinite(kg) || kg < 0 || !$('#inv-received-date').value) return toast('Enter material, lot, category, amount and date', true);
+      if (items.some(item => item.name.toLowerCase() === name.toLowerCase() && item.lot.toLowerCase() === lot.toLowerCase())) return toast('This material and lot already exist', true);
+      state.items.push({ id: 'ipad-' + SlurryLog.newId(16), name, lot, category, supplier: $('#inv-supplier').value.trim(), kg, receivedDate: $('#inv-received-date').value });
+      await setMeta('inventoryChanges', state); await viewInventory(); toast('Lot created');
+    };
+    $('#inv-export').onclick = async () => {
+      const data = JSON.stringify({ type: 'tracker-ipad-inventory', version: 1, exported: new Date().toISOString(), items: state.items, moves: state.moves }, null, 2);
+      const file = new File([data], 'inventory-changes.json', { type: 'application/json' });
+      if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+        try { await navigator.share({ files: [file], title: 'Inventory changes' }); } catch (error) { if (error.name !== 'AbortError') toast('Could not share: ' + error.message, true); }
+      } else {
+        const url = URL.createObjectURL(file), link = document.createElement('a'); link.href = url; link.download = file.name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+      }
+    };
   }
 
   /* ═════════════════════════ NEW: from a recipe, or blank ═════════════════ */
@@ -665,8 +750,9 @@
           const list = await SlurryLog.joinLotParts(Array.from(got.values()));
           if (!list || !Array.isArray(list.lots)) throw new Error('unexpected contents');
           await setMeta('lots', list); LOTS = list;
+          await reconcileInventory(list);
           if (stream) stream.getTracks().forEach(tr => tr.stop());
-          toast(`Lot list updated: ${list.lots.length} lots, ${(list.rc || []).length} recipes`); location.hash = '#/';
+          toast(`Lot list updated: ${list.lots.length} lots, ${(list.rc || []).length} recipes`); location.hash = location.hash.startsWith('#/scan/inventory') ? '#/inventory' : '#/';
         } catch (err) { $('#scan-msg').textContent = 'Could not read the list (' + (err.message || err) + '). Try again.'; stop = false; got.clear(); raf = requestAnimationFrame(loop); }
       }
     };
@@ -811,5 +897,5 @@
   }
   start().catch(err => { $('#view').innerHTML = `<div class="note bad">Slurry Log could not start: ${esc(err.message || err)}</div>`; });
   window.SlurryLogApp = { _test: { blankEntry, cardEntry, summaryLines, buildFiles, storePhoto, put, get, getAll, photosOf, upgrade, entryFromRecipe, recipes, setMeta, meta,
-    setLots: v => { LOTS = v; }, setMine: v => { MINE = v; }, get mine() { return MINE; } } };
+    inventoryState, inventoryItems, reconcileInventory, setLots: v => { LOTS = v; }, setMine: v => { MINE = v; }, get mine() { return MINE; } } };
 })();

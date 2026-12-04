@@ -1,7 +1,7 @@
 /* Slurry Log service worker — makes the app open with no network.
    Cache-first for the app's own files. Bump VERSION whenever any file in the
    list changes (app.js has the same number); the publish script checks they match. */
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const CACHE = 'slurrylog-' + VERSION;
 const ASSETS = ['./', 'index.html', 'app.js', 'codec.js', 'style.css', 'manifest.webmanifest',
   'vendor/jsQR.js', 'icons/icon-180.png', 'icons/icon-512.png'];
